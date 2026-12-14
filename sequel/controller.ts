@@ -72,6 +72,24 @@ function absoluteFilePath(path: string, workspaceFolder: string): string {
   return resolve(workspaceFolder, path.replace(/^~(?=$|\/)/, homedir()));
 }
 
+function hostAndDatabaseIn(url: string | undefined): { host?: string; database?: string } {
+  if (!url) return {};
+  try {
+    const parsed = new URL(url);
+    return { host: parsed.hostname || undefined, database: decodeURIComponent(parsed.pathname.replace(/^\//, "")) || undefined };
+  } catch {
+    return {};
+  }
+}
+
+function defaultConnectionName(dialect: DbDialect, filePath: string | undefined, input: AddConnectionInput): string {
+  if (filePath) return basename(filePath);
+  const inUrl = hostAndDatabaseIn(input.url?.trim());
+  const database = input.database?.trim() || inUrl.database;
+  const host = input.host?.trim() || inUrl.host || "local";
+  return `${DIALECT_META[dialect].label} (${database ?? host})`;
+}
+
 function connectionFromInput(input: AddConnectionInput, id: string, workspaceFolder: string): ConnectionSecret {
   const rawTarget = input.url?.trim() || input.filePath?.trim() || "";
   const dialect: DbDialect | null = input.dialect ?? (rawTarget ? inferDialectFromTarget(rawTarget) : null);
@@ -95,13 +113,9 @@ function connectionFromInput(input: AddConnectionInput, id: string, workspaceFol
   }
   const filePath = typedFilePath ? absoluteFilePath(typedFilePath, workspaceFolder) : undefined;
 
-  const defaultName =
-    input.name?.trim() ||
-    (filePath ? basename(filePath) : input.database?.trim() ? `${DIALECT_META[dialect].label} (${input.database.trim()})` : `${DIALECT_META[dialect].label} (${input.host || "local"})`);
-
   return {
     id,
-    name: defaultName,
+    name: input.name?.trim() || defaultConnectionName(dialect, filePath, input),
     dialect,
     source: "manual",
     ...(input.url?.trim() && !isFileDialect ? { url: input.url.trim() } : {}),

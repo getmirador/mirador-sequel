@@ -82,6 +82,15 @@ describe("adding a database in the Sequel tab", () => {
     expect((await tabState(tab)).connections.find((connection) => connection.id === saved.connection.id)?.readOnly).toBe(true);
   });
 
+  test("names a database added by URL after the database or host in the URL", async () => {
+    const tab = openWorkspaceTab({ id: "ws-add-names", name: "Names", folder: dir });
+    const nameOf = async (url: string) => ((await tabAction(tab, { type: "add-connection", url })) as SavedConnection).connection.name;
+
+    expect(await nameOf("postgres://app:pw@db.example.com:5432/shop")).toBe("PostgreSQL (shop)");
+    expect(await nameOf("libsql://mydb-org.turso.io")).toBe("LibSQL / Turso (mydb-org.turso.io)");
+    expect(await nameOf("mysql://root@127.0.0.1:3307")).toBe("MySQL (127.0.0.1)");
+  });
+
   test("a server URL that's already listed is chosen, but one with another password is saved anew", async () => {
     const workspaceFolder = join(dir, "env-app");
     mkdirSync(workspaceFolder, { recursive: true });
