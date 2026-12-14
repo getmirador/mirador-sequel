@@ -39,6 +39,18 @@ function WorkspaceTabApp() {
   const [checkedTables, setCheckedTables] = useState<string[]>([]);
 
   const [showAddConn, setShowAddConn] = useState(false);
+  const [schemaDrawerOpen, setSchemaDrawerOpen] = useState(false);
+  const schemaFilterInput = useRef<HTMLInputElement>(null);
+  const schemaDrawerToggle = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    if (schemaDrawerOpen) schemaFilterInput.current?.focus();
+  }, [schemaDrawerOpen]);
+
+  const closeSchemaDrawer = () => {
+    setSchemaDrawerOpen(false);
+    schemaDrawerToggle.current?.focus();
+  };
 
   useEffect(() => {
     return bridge().onState(setState);
@@ -121,6 +133,7 @@ function WorkspaceTabApp() {
     const previewSql =
       activeConn.dialect === "mssql" ? `SELECT TOP 100 * FROM ${ref};` : `SELECT * FROM ${ref} LIMIT 100;`;
     editSql(previewSql);
+    setSchemaDrawerOpen(false);
     void handleRunQuery(previewSql);
   };
 
@@ -254,6 +267,16 @@ function WorkspaceTabApp() {
         {showAddConn && <AddDatabaseForm onSaved={handleConnectionSaved} onClose={() => setShowAddConn(false)} />}
 
         <div className="tabs-row">
+          <button
+            ref={schemaDrawerToggle}
+            type="button"
+            className="btn-secondary btn-xs schema-drawer-toggle"
+            aria-expanded={schemaDrawerOpen}
+            aria-controls="schema-sidebar"
+            onClick={() => setSchemaDrawerOpen((open) => !open)}
+          >
+            Schema{checkedTables.length > 0 ? ` (${checkedTables.length})` : ""}
+          </button>
           <div className="seg-group mode-seg" role="tablist" aria-label="Workbench views">
             <WorkbenchTabButton tab="query" activeTab={activeTab} onSelect={setActiveTab}>
               Query
@@ -296,8 +319,14 @@ function WorkspaceTabApp() {
       )}
 
       <div className="workbench-body">
-        {/* Left Schema Explorer */}
-        <aside className="schema-sidebar">
+        {schemaDrawerOpen && <div className="drawer-backdrop" onClick={closeSchemaDrawer} />}
+        <aside
+          id="schema-sidebar"
+          className={`schema-sidebar ${schemaDrawerOpen ? "open" : ""}`}
+          onKeyDown={(event) => {
+            if (event.key === "Escape" && schemaDrawerOpen) closeSchemaDrawer();
+          }}
+        >
           <div className="sidebar-head">
             <strong>Schema</strong>
             {activeConn && (
@@ -311,9 +340,13 @@ function WorkspaceTabApp() {
                 ↻
               </button>
             )}
+            <button type="button" className="btn-ghost btn-xs drawer-close" aria-label="Close schema" onClick={closeSchemaDrawer}>
+              ✕
+            </button>
           </div>
           <div className="sidebar-search">
             <input
+              ref={schemaFilterInput}
               type="text"
               className="inline-input sidebar-filter"
               placeholder="Filter tables…"
