@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type PointerEvent } from "react";
 import { DIALECT_META, formatSchemaForPrompt, type SchemaInfo, type TableInfo } from "../sequel/model.ts";
 
 interface ErGraphProps {
@@ -30,9 +30,54 @@ const MAX_COLS = 14;
 const GAP_X = 64;
 const GAP_Y = 36;
 const PAD = 28;
+const MIN_ZOOM = 0.2;
+const MAX_ZOOM = 2;
+const ZOOM_STEP = 1.15;
+const DRAG_THRESHOLD_PX = 4;
+const FIT_MARGIN_PX = 8;
+const ZOOM_KEY = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl";
+
+interface Point {
+  x: number;
+  y: number;
+}
+
+interface ZoomAnchor {
+  pointer: Point;
+  content: Point;
+}
+
+interface Pan {
+  startX: number;
+  startY: number;
+  left: number;
+  top: number;
+  moved: boolean;
+}
 
 function tableKeyOf(t: Pick<TableInfo, "schema" | "name">): string {
   return t.schema && t.schema !== "main" ? `${t.schema}.${t.name}` : t.name;
+}
+
+function clampZoom(zoom: number): number {
+  return Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, zoom));
+}
+
+function wheelZoomFactor(deltaY: number): number {
+  return Math.exp(-Math.max(-50, Math.min(50, deltaY)) * 0.005);
+}
+
+function layoutsNamed(layouts: TableLayout[], names: string[]): TableLayout[] {
+  const wanted = new Set(names.map((name) => name.toLowerCase()));
+  return layouts.filter((layout) => wanted.has(layout.key.toLowerCase()) || wanted.has(layout.table.name.toLowerCase()));
+}
+
+function centerOf(layouts: TableLayout[]): { x: number; y: number } {
+  const left = Math.min(...layouts.map((l) => l.x));
+  const right = Math.max(...layouts.map((l) => l.x + l.w));
+  const top = Math.min(...layouts.map((l) => l.y));
+  const bottom = Math.max(...layouts.map((l) => l.y + l.h));
+  return { x: (left + right) / 2, y: (top + bottom) / 2 };
 }
 
 /** Interactive SVG Entity-Relationship diagram with FK connectors, zoom, table selection, and agent handoff. */
@@ -50,6 +95,12 @@ export function ErGraph({
   const selected = selectedTables ?? ownSelection;
   const setSelected = onSelectedTablesChange ?? setOwnSelection;
   const [zoom, setZoom] = useState(1);
+  const scrollBox = useRef<HTMLDivElement>(null);
+  const shownZoom = useRef(zoom);
+  shownZoom.current = zoom;
+  const zoomAnchor = useRef<ZoomAnchor | null>(null);
+  const pan = useRef<Pan | null>(null);
+  const clickEndsPan = useRef(false);
 
   const visibleTables = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -149,6 +200,93 @@ export function ErGraph({
 
   const selectedSet = useMemo(() => new Set(selected.map((s) => s.toLowerCase())), [selected]);
 
+  const zoomAround = (factor: number, point?: Point) => {
+    const box = scrollBox.current;
+    if (!box) return;
+    const pointer = point ?? { x: box.clientWidth / 2, y: box.clientHeight / 2 };
+    const content = { x: (box.scrollLeft + pointer.x) / shownZoom.current, y: (box.scrollTop + pointer.y) / shownZoom.current };
+    zoomAnchor.current = { pointer, content };
+    setZoom((current) => clampZoom(current * factor));
+  };
+
+  const fitToBox = () => {
+    const box = scrollBox.current;
+    if (!box) return;
+    zoomAnchor.current = null;
+    const fittingZoom = Math.min((box.clientWidth - FIT_MARGIN_PX) / width, (box.clientHeight - FIT_MARGIN_PX) / height);
+    setZoom(clampZoom(Math.min(1, fittingZoom)));
+    box.scrollTo({ left: 0, top: 0 });
+  };
+
+  useLayoutEffect(() => {
+    const box = scrollBox.current;
+    const anchor = zoomAnchor.current;
+    zoomAnchor.current = null;
+    if (!box || !anchor) return;
+    box.scrollLeft = anchor.content.x * zoom - anchor.pointer.x;
+    box.scrollTop = anchor.content.y * zoom - anchor.pointer.y;
+  }, [zoom]);
+
+  useLayoutEffect(() => {
+    const box = scrollBox.current;
+    const focused = layoutsNamed(layouts, focusTables ?? []);
+    if (!box || focused.length === 0) return;
+    const center = centerOf(focused);
+    box.scrollTo({ left: Math.max(0, center.x * zoom - box.clientWidth / 2), top: Math.max(0, center.y * zoom - box.clientHeight / 2) });
+  }, []);
+
+  useEffect(() => {
+    const box = scrollBox.current;
+    if (!box) return;
+    const zoomOnModifiedWheel = (event: WheelEvent) => {
+      if (!event.ctrlKey && !event.metaKey) return;
+      event.preventDefault();
+      const bounds = box.getBoundingClientRect();
+      zoomAround(wheelZoomFactor(event.deltaY), { x: event.clientX - bounds.left, y: event.clientY - bounds.top });
+    };
+    box.addEventListener("wheel", zoomOnModifiedWheel, { passive: false });
+    return () => box.removeEventListener("wheel", zoomOnModifiedWheel);
+  }, []);
+
+  const startPan = (event: PointerEvent<HTMLDivElement>) => {
+    const box = scrollBox.current;
+    clickEndsPan.current = false;
+    if (!box || event.pointerType !== "mouse" || event.button !== 0 || !(event.target as Element).closest("svg")) return;
+    pan.current = { startX: event.clientX, startY: event.clientY, left: box.scrollLeft, top: box.scrollTop, moved: false };
+  };
+
+  const continuePan = (event: PointerEvent<HTMLDivElement>) => {
+    const box = scrollBox.current;
+    const current = pan.current;
+    if (!box || !current) return;
+    if (event.buttons === 0) {
+      endPan();
+      return;
+    }
+    const dx = event.clientX - current.startX;
+    const dy = event.clientY - current.startY;
+    if (!current.moved) {
+      if (Math.hypot(dx, dy) < DRAG_THRESHOLD_PX) return;
+      current.moved = true;
+      box.setPointerCapture(event.pointerId);
+      box.dataset.panning = "";
+    }
+    box.scrollLeft = current.left - dx;
+    box.scrollTop = current.top - dy;
+  };
+
+  const endPan = () => {
+    clickEndsPan.current = pan.current?.moved ?? false;
+    pan.current = null;
+    if (scrollBox.current) delete scrollBox.current.dataset.panning;
+  };
+
+  const swallowClickEndingPan = (event: MouseEvent<HTMLDivElement>) => {
+    if (!clickEndsPan.current) return;
+    clickEndsPan.current = false;
+    event.stopPropagation();
+  };
+
   const toggleSelect = (key: string) => {
     const sameTable = (picked: string) => picked.toLowerCase() === key.toLowerCase();
     setSelected(selected.some(sameTable) ? selected.filter((picked) => !sameTable(picked)) : [...selected, key]);
@@ -176,15 +314,18 @@ export function ErGraph({
           value={search}
           onChange={(e) => setSearch(e.target.value)}
         />
-        <div className="seg-group seg-xs">
-          <button type="button" onClick={() => setZoom((z) => Math.max(0.5, Number((z - 0.15).toFixed(2))))}>
+        <div className="seg-group seg-xs" role="group" aria-label="Zoom">
+          <button type="button" aria-label="Zoom out" onClick={() => zoomAround(1 / ZOOM_STEP)}>
             −
           </button>
-          <button type="button" onClick={() => setZoom(1)}>
+          <button type="button" title="Back to 100%" onClick={() => zoomAround(1 / zoom)}>
             {Math.round(zoom * 100)}%
           </button>
-          <button type="button" onClick={() => setZoom((z) => Math.min(1.6, Number((z + 0.15).toFixed(2))))}>
+          <button type="button" aria-label="Zoom in" onClick={() => zoomAround(ZOOM_STEP)}>
             +
+          </button>
+          <button type="button" title="Show every table" onClick={fitToBox}>
+            Fit
           </button>
         </div>
         {selected.length > 0 && (
@@ -197,9 +338,20 @@ export function ErGraph({
             {selected.length > 0 ? `Ask agent (${selected.length} selected)` : "Send schema to agent"}
           </button>
         )}
+        <span className="muted-text er-hint">
+          Click a table to select it{onBrowseTable ? ", double-click to browse it" : ""}. Drag to pan, {ZOOM_KEY}-scroll to zoom.
+        </span>
       </div>
 
-      <div className="er-scroll">
+      <div
+        ref={scrollBox}
+        className="er-scroll"
+        onPointerDown={startPan}
+        onPointerMove={continuePan}
+        onPointerUp={endPan}
+        onPointerCancel={endPan}
+        onClickCapture={swallowClickEndingPan}
+      >
         {layouts.length === 0 ? (
           <div className="empty-card">No tables or views found in this database.</div>
         ) : (

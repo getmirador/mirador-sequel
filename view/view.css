@@ -607,7 +607,9 @@ button {
   overflow: auto;
   background: light-dark(#eef1f6, #0d0f14);
 }
-.er-svg { display: block; }
+.er-svg { display: block; cursor: grab; user-select: none; }
+.er-scroll[data-panning], .er-scroll[data-panning] .er-svg, .er-scroll[data-panning] .er-table-group { cursor: grabbing; }
+.er-hint { flex-basis: 100%; font-size: 11px; }
 .er-edge {
   fill: none;
   stroke: light-dark(#94a3b8, #475569);
