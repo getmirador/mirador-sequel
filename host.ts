@@ -8,6 +8,7 @@ import type {
 } from "./mirador/api.ts";
 import {
   SequelController,
+  type AddConnectionInput,
   summarizeExplainForAgent,
   summarizeProposalForAgent,
   summarizeProposalOutcomeForAgent,
@@ -29,6 +30,32 @@ const VALID_DIALECTS = new Set<DbDialect>(["postgres", "mysql", "mariadb", "sqli
 
 function asDialect(value: unknown): DbDialect | undefined {
   return typeof value === "string" && VALID_DIALECTS.has(value as DbDialect) ? (value as DbDialect) : undefined;
+}
+
+function asOptionalString(value: unknown): string | undefined {
+  return typeof value === "string" ? value : undefined;
+}
+
+function asPort(value: unknown): number | undefined {
+  if (typeof value === "number") return value;
+  return typeof value === "string" && value.trim() ? Number(value) : undefined;
+}
+
+function connectionInputOf(action: Record<string, unknown>): AddConnectionInput {
+  return {
+    name: asOptionalString(action.name),
+    dialect: asDialect(action.dialect),
+    url: asOptionalString(action.url),
+    filePath: asOptionalString(action.filePath),
+    host: asOptionalString(action.host),
+    port: asPort(action.port),
+    database: asOptionalString(action.database),
+    username: asOptionalString(action.username),
+    password: asOptionalString(action.password),
+    authToken: asOptionalString(action.authToken),
+    tls: action.tls === "disable" || action.tls === "prefer" || action.tls === "require" ? action.tls : undefined,
+    readOnly: action.readOnly === true,
+  };
 }
 
 function asStringArray(value: unknown): string[] | undefined {
@@ -416,23 +443,12 @@ const host: CanvasHost<SequelCanvasItemData> = {
           return { ok: true };
         }
         case "add-connection": {
-          const created = controller.addManualConnection(context.storage, {
-            name: typeof action.name === "string" ? action.name : undefined,
-            dialect: asDialect(action.dialect),
-            url: typeof action.url === "string" ? action.url : undefined,
-            filePath: typeof action.filePath === "string" ? action.filePath : undefined,
-            host: typeof action.host === "string" ? action.host : undefined,
-            port: typeof action.port === "number" ? action.port : typeof action.port === "string" && action.port.trim() ? Number(action.port) : undefined,
-            database: typeof action.database === "string" ? action.database : undefined,
-            username: typeof action.username === "string" ? action.username : undefined,
-            password: typeof action.password === "string" ? action.password : undefined,
-            authToken: typeof action.authToken === "string" ? action.authToken : undefined,
-            tls: action.tls === "disable" || action.tls === "prefer" || action.tls === "require" ? action.tls : undefined,
-            readOnly: action.readOnly === true,
-          });
+          const created = controller.addManualConnection(context.storage, wsFolder, connectionInputOf(action));
           context.changed();
           return created;
         }
+        case "test-new-connection":
+          return controller.testUnsavedConnection(wsFolder, connectionInputOf(action));
         case "remove-connection": {
           controller.removeManualConnection(wsId, context.storage, String(action.connectionId ?? ""));
           context.changed();

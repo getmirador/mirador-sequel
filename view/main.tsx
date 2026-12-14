@@ -4,12 +4,13 @@ import type { PluginItem } from "../mirador/api.ts";
 import {
   DIALECT_META,
   qualifiedTableName,
-  type DbDialect,
+  type ConnectionPublic,
   type MutationProposal,
   type SequelCanvasItemData,
   type SequelTabState,
   type TableInfo,
 } from "../sequel/model.ts";
+import { AddDatabaseForm } from "./AddDatabaseForm.tsx";
 import { bridge, errorText, sendAction } from "./bridge.ts";
 import { DataGrid } from "./DataGrid.tsx";
 import { ErGraph } from "./ErGraph.tsx";
@@ -21,8 +22,6 @@ import { useConnectionDraft } from "./useConnectionDraft.ts";
 import viewStyles from "./view.css" with { type: "text" };
 
 type WorkbenchTab = "query" | "er" | "explain" | "proposals";
-
-const ALL_DIALECTS: DbDialect[] = ["postgres", "mysql", "mariadb", "sqlite", "clickhouse", "duckdb", "libsql", "mssql"];
 
 function WorkspaceTabApp() {
   const [state, setState] = useState<SequelTabState | null>(null);
@@ -36,18 +35,7 @@ function WorkspaceTabApp() {
   const [expandedTables, setExpandedTables] = useState<Record<string, boolean>>({});
   const [checkedTables, setCheckedTables] = useState<string[]>([]);
 
-  // Add connection form state
   const [showAddConn, setShowAddConn] = useState(false);
-  const [newDialect, setNewDialect] = useState<DbDialect>("postgres");
-  const [newName, setNewName] = useState("");
-  const [newUrl, setNewUrl] = useState("");
-  const [newHost, setNewHost] = useState("localhost");
-  const [newPort, setNewPort] = useState("5432");
-  const [newDatabase, setNewDatabase] = useState("");
-  const [newUser, setNewUser] = useState("");
-  const [newPassword, setNewPassword] = useState("");
-  const [newToken, setNewToken] = useState("");
-  const [newReadOnly, setNewReadOnly] = useState(false);
 
   useEffect(() => {
     return bridge().onState(setState);
@@ -84,38 +72,10 @@ function WorkspaceTabApp() {
     }
   }, []);
 
-  const handleDialectChange = (dialect: DbDialect) => {
-    setNewDialect(dialect);
-    const defPort = DIALECT_META[dialect].defaultPort;
-    setNewPort(defPort ? String(defPort) : "");
-  };
-
-  const handleAddConnection = async () => {
-    const isFile = newDialect === "sqlite" || newDialect === "duckdb";
-    await runAction(
-      {
-        type: "add-connection",
-        name: newName.trim() || undefined,
-        dialect: newDialect,
-        ...(isFile ? { filePath: newUrl.trim() } : newUrl.trim() ? { url: newUrl.trim() } : {
-          host: newHost.trim(),
-          port: newPort.trim() ? Number(newPort) : undefined,
-          database: newDatabase.trim() || undefined,
-          username: newUser.trim() || undefined,
-          password: newPassword || undefined,
-        }),
-        ...(newToken.trim() ? { authToken: newToken.trim() } : {}),
-        readOnly: newReadOnly,
-      },
-      () => {
-        setShowAddConn(false);
-        setNewName("");
-        setNewUrl("");
-        setNewPassword("");
-        setNewToken("");
-        setInfoNotice("Connection saved (credentials stay host-only).");
-      },
-    );
+  const handleConnectionSaved = (connection: ConnectionPublic) => {
+    setShowAddConn(false);
+    setBannerError(null);
+    setInfoNotice(`Saved ${connection.name}.`);
   };
 
   const handleTestConnection = async () => {
@@ -200,8 +160,6 @@ function WorkspaceTabApp() {
     );
   });
 
-  const isFileDialect = newDialect === "sqlite" || newDialect === "duckdb";
-
   return (
     <div className="sequel-shell">
       <header className="toolbar">
@@ -279,62 +237,7 @@ function WorkspaceTabApp() {
           </button>
         </div>
 
-        {showAddConn && (
-          <div className="add-conn-panel">
-            <div className="add-conn-row">
-              <div className="seg-group seg-xs" aria-label="Database dialect">
-                {ALL_DIALECTS.map((d) => (
-                  <button key={d} type="button" className={newDialect === d ? "active" : ""} onClick={() => handleDialectChange(d)}>
-                    {DIALECT_META[d].badge}
-                  </button>
-                ))}
-              </div>
-              <input
-                type="text"
-                className="inline-input"
-                placeholder="Display name (optional)"
-                value={newName}
-                onChange={(e) => setNewName(e.target.value)}
-              />
-              <label className="inline-check">
-                <input type="checkbox" checked={newReadOnly} onChange={(e) => setNewReadOnly(e.target.checked)} />
-                Read-only lock
-              </label>
-            </div>
-
-            <div className="add-conn-row">
-              <input
-                type="text"
-                className="inline-input url-wide mono"
-                placeholder={isFileDialect ? `/path/to/database.${newDialect === "sqlite" ? "sqlite" : "duckdb"}` : `Connection URL (${DIALECT_META[newDialect].sampleUrl})`}
-                value={newUrl}
-                onChange={(e) => setNewUrl(e.target.value)}
-              />
-              {newDialect === "libsql" && (
-                <input
-                  type="password"
-                  className="inline-input mono"
-                  placeholder="Turso / LibSQL auth token"
-                  value={newToken}
-                  onChange={(e) => setNewToken(e.target.value)}
-                />
-              )}
-              <button type="button" className="btn-primary btn-xs" disabled={isBusy} onClick={() => void handleAddConnection()}>
-                Save connection
-              </button>
-            </div>
-
-            {!isFileDialect && !newUrl.trim() && (
-              <div className="add-conn-row">
-                <input type="text" className="inline-input mono" placeholder="Host" value={newHost} onChange={(e) => setNewHost(e.target.value)} />
-                <input type="text" className="inline-input-sm mono" placeholder="Port" value={newPort} onChange={(e) => setNewPort(e.target.value)} />
-                <input type="text" className="inline-input mono" placeholder="Database" value={newDatabase} onChange={(e) => setNewDatabase(e.target.value)} />
-                <input type="text" className="inline-input mono" placeholder="User" value={newUser} onChange={(e) => setNewUser(e.target.value)} />
-                <input type="password" className="inline-input mono" placeholder="Password (host-only)" value={newPassword} onChange={(e) => setNewPassword(e.target.value)} />
-              </div>
-            )}
-          </div>
-        )}
+        {showAddConn && <AddDatabaseForm onSaved={handleConnectionSaved} onClose={() => setShowAddConn(false)} />}
 
         <div className="tabs-row">
           <div className="seg-group mode-seg" role="tablist">

@@ -88,14 +88,25 @@ export class BunSqlAdapter implements DbAdapter {
 
   constructor(readonly dialect: BunSqlDialect) {}
 
+  private poolKey(conn: ConnectionSecret): string {
+    return `${conn.id}:${conn.url ?? ""}:${conn.host ?? ""}:${conn.port ?? ""}:${conn.database ?? ""}:${conn.username ?? ""}`;
+  }
+
   private clientFor(conn: ConnectionSecret): SQL {
-    const key = `${conn.id}:${conn.url ?? ""}:${conn.host ?? ""}:${conn.port ?? ""}:${conn.database ?? ""}:${conn.username ?? ""}`;
+    const key = this.poolKey(conn);
     let client = this.pools.get(key);
     if (!client) {
       client = createSqlClient(this.dialect, conn);
       this.pools.set(key, client);
     }
     return client;
+  }
+
+  async release(conn: ConnectionSecret): Promise<void> {
+    const key = this.poolKey(conn);
+    const client = this.pools.get(key);
+    this.pools.delete(key);
+    await client?.close().catch(() => {});
   }
 
   async close(): Promise<void> {

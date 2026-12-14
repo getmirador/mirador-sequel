@@ -66,6 +66,60 @@ function isMiradorStateFile(filePath: string | undefined): boolean {
   return resolve(filePath) === resolve(join(homedir(), ".mirador", "state.sqlite"));
 }
 
+function absoluteFilePath(path: string, workspaceFolder: string): string {
+  if (path === ":memory:") return path;
+  return resolve(workspaceFolder, path.replace(/^~(?=$|\/)/, homedir()));
+}
+
+function connectionFromInput(input: AddConnectionInput, id: string, workspaceFolder: string): ConnectionSecret {
+  const rawTarget = input.url?.trim() || input.filePath?.trim() || "";
+  const dialect: DbDialect | null = input.dialect ?? (rawTarget ? inferDialectFromTarget(rawTarget) : null);
+  if (!dialect) {
+    throw new Error("Choose a database dialect or provide a connection URL with a scheme (postgres://, mysql://, mariadb://, sqlite://, clickhouse://, duckdb://, libsql://, mssql://).");
+  }
+
+  const isFileDialect = dialect === "sqlite" || dialect === "duckdb";
+  const typedFilePath = isFileDialect
+    ? (input.filePath?.trim() || rawTarget).replace(/^(?:sqlite3?|duckdb|file):\/\//i, "")
+    : undefined;
+
+  if (isFileDialect && !typedFilePath) {
+    throw new Error(`Provide a file path for ${DIALECT_META[dialect].label}.`);
+  }
+  if (!isFileDialect && !input.url?.trim() && !input.host?.trim()) {
+    throw new Error(`Provide a connection URL or host for ${DIALECT_META[dialect].label}.`);
+  }
+  if (input.port !== undefined && !(Number.isInteger(input.port) && input.port >= 1 && input.port <= 65535)) {
+    throw new Error("The port must be a whole number from 1 to 65535.");
+  }
+  const filePath = typedFilePath ? absoluteFilePath(typedFilePath, workspaceFolder) : undefined;
+
+  const defaultName =
+    input.name?.trim() ||
+    (filePath ? basename(filePath) : input.database?.trim() ? `${DIALECT_META[dialect].label} (${input.database.trim()})` : `${DIALECT_META[dialect].label} (${input.host || "local"})`);
+
+  return {
+    id,
+    name: defaultName,
+    dialect,
+    source: "manual",
+    ...(input.url?.trim() && !isFileDialect ? { url: input.url.trim() } : {}),
+    ...(filePath ? { filePath } : {}),
+    ...(input.host?.trim() ? { host: input.host.trim() } : {}),
+    ...(input.port !== undefined ? { port: input.port } : {}),
+    ...(input.database?.trim() ? { database: input.database.trim() } : {}),
+    ...(input.username?.trim() ? { username: input.username.trim() } : {}),
+    ...(input.password ? { password: input.password } : {}),
+    ...(input.authToken ? { authToken: input.authToken } : {}),
+    ...(input.tls ? { tls: input.tls } : {}),
+    readOnly: isMiradorStateFile(filePath) ? true : Boolean(input.readOnly),
+  };
+}
+
+function uniqueId(prefix: string): string {
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+}
+
 /** Manages workspace connections (with host-only secrets), schema caching, read-only queries, EXPLAIN plans, and dry-run mutation proposals. */
 export class SequelController {
   private readonly registry = new AdapterRegistry();
@@ -236,46 +290,8 @@ export class SequelController {
     this.writeMeta(storage, meta);
   }
 
-  addManualConnection(storage: CanvasPluginStorage, input: AddConnectionInput): ConnectionPublic {
-    const rawTarget = input.url?.trim() || input.filePath?.trim() || "";
-    const dialect: DbDialect | null = input.dialect ?? (rawTarget ? inferDialectFromTarget(rawTarget) : null);
-    if (!dialect) {
-      throw new Error("Choose a database dialect or provide a connection URL with a scheme (postgres://, mysql://, mariadb://, sqlite://, clickhouse://, duckdb://, libsql://, mssql://).");
-    }
-
-    const isFileDialect = dialect === "sqlite" || dialect === "duckdb";
-    const filePath = isFileDialect
-      ? (input.filePath?.trim() || rawTarget.replace(/^(?:sqlite3?|duckdb|file):\/\//i, ""))
-      : undefined;
-
-    if (isFileDialect && !filePath) {
-      throw new Error(`Provide a file path for ${DIALECT_META[dialect].label}.`);
-    }
-    if (!isFileDialect && !input.url?.trim() && !input.host?.trim()) {
-      throw new Error(`Provide a connection URL or host for ${DIALECT_META[dialect].label}.`);
-    }
-
-    const defaultName =
-      input.name?.trim() ||
-      (filePath ? basename(filePath) : input.database?.trim() ? `${DIALECT_META[dialect].label} (${input.database.trim()})` : `${DIALECT_META[dialect].label} (${input.host || "local"})`);
-
-    const secret: ConnectionSecret = {
-      id: `manual-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      name: defaultName,
-      dialect,
-      source: "manual",
-      ...(input.url?.trim() && !isFileDialect ? { url: input.url.trim() } : {}),
-      ...(filePath ? { filePath } : {}),
-      ...(input.host?.trim() ? { host: input.host.trim() } : {}),
-      ...(typeof input.port === "number" && Number.isFinite(input.port) ? { port: input.port } : {}),
-      ...(input.database?.trim() ? { database: input.database.trim() } : {}),
-      ...(input.username?.trim() ? { username: input.username.trim() } : {}),
-      ...(input.password ? { password: input.password } : {}),
-      ...(input.authToken ? { authToken: input.authToken } : {}),
-      ...(input.tls ? { tls: input.tls } : {}),
-      readOnly: isMiradorStateFile(filePath) ? true : Boolean(input.readOnly),
-    };
-
+  addManualConnection(storage: CanvasPluginStorage, workspaceFolder: string, input: AddConnectionInput): ConnectionPublic {
+    const secret = connectionFromInput(input, uniqueId("manual"), workspaceFolder);
     const secrets = this.readSecrets(storage);
     secrets.manualConnections = [secret, ...secrets.manualConnections];
     this.writeSecrets(storage, secrets);
@@ -285,6 +301,18 @@ export class SequelController {
     this.writeMeta(storage, meta);
 
     return toPublicConnection(secret);
+  }
+
+  async testUnsavedConnection(workspaceFolder: string, input: AddConnectionInput): Promise<{ ok: boolean; version?: string; latencyMs: number }> {
+    const conn = connectionFromInput(input, uniqueId("unsaved"), workspaceFolder);
+    const adapter = this.registry.get(conn.dialect);
+    try {
+      return await adapter.testConnection(conn);
+    } catch (err) {
+      throw new Error(describeError(err, conn));
+    } finally {
+      await adapter.release?.(conn);
+    }
   }
 
   removeManualConnection(workspaceId: string, storage: CanvasPluginStorage, connectionId: string) {

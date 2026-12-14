@@ -196,6 +196,14 @@ button {
   color: inherit;
 }
 .url-wide { flex: 1; min-width: 240px; }
+.add-conn-status {
+  flex: 1;
+  min-width: 200px;
+  font-size: 11.5px;
+  color: var(--mirador-muted, light-dark(#4b5563, #a1a7b3));
+}
+.add-conn-status.ok { color: light-dark(#15803d, #4ade80); }
+.add-conn-status.error { color: light-dark(#b91c1c, #f87171); }
 .inline-check {
   display: inline-flex;
   align-items: center;

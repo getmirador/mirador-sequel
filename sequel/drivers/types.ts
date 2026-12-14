@@ -39,5 +39,7 @@ export interface DbAdapter {
   explainQuery(conn: ConnectionSecret, sql: string, options?: { analyze?: boolean }): Promise<ExplainPlan>;
   dryRunMutation(conn: ConnectionSecret, sql: string, options?: { maxDiffRows?: number }): Promise<DryRunResult>;
   applyMutation(conn: ConnectionSecret, sql: string): Promise<ApplyResult>;
+  /** Closes what the adapter keeps open for this one connection. */
+  release?(conn: ConnectionSecret): Promise<void>;
   close?(): Promise<void>;
 }
