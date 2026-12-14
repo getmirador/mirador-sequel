@@ -1,0 +1,616 @@
+import { homedir } from "node:os";
+import { basename, join, resolve } from "node:path";
+import type { CanvasPluginStorage } from "../mirador/api.ts";
+import { discoverWorkspaceConnections } from "./discovery.ts";
+import { AdapterRegistry } from "./drivers/index.ts";
+import {
+  DIALECT_META,
+  inferDialectFromTarget,
+  scrubSecrets,
+  toPublicConnection,
+  type ConnectionPublic,
+  type ConnectionSecret,
+  type DbDialect,
+  type ExplainPlan,
+  type MutationProposal,
+  type QueryHistoryEntry,
+  type QueryResult,
+  type SchemaInfo,
+  type SequelTabState,
+} from "./model.ts";
+import { analyzeSql } from "./sql-guard.ts";
+
+const STATE_KEY = "sequel:workspace-state:v1";
+const SECRETS_KEY = "sequel:workspace-secrets:v1";
+const MAX_HISTORY = 30;
+const MAX_PROPOSALS = 25;
+
+interface PersistedTabMeta {
+  activeConnectionId: string | null;
+  readOnlyOverrides: Record<string, boolean>;
+  proposals: MutationProposal[];
+  history: QueryHistoryEntry[];
+}
+
+interface PersistedSecrets {
+  manualConnections: ConnectionSecret[];
+}
+
+export interface AddConnectionInput {
+  name?: string;
+  dialect?: DbDialect;
+  url?: string;
+  filePath?: string;
+  host?: string;
+  port?: number;
+  database?: string;
+  username?: string;
+  password?: string;
+  authToken?: string;
+  tls?: "disable" | "prefer" | "require";
+  readOnly?: boolean;
+}
+
+function emptyMeta(): PersistedTabMeta {
+  return {
+    activeConnectionId: null,
+    readOnlyOverrides: {},
+    proposals: [],
+    history: [],
+  };
+}
+
+function isMiradorStateFile(filePath: string | undefined): boolean {
+  if (!filePath) return false;
+  return resolve(filePath) === resolve(join(homedir(), ".mirador", "state.sqlite"));
+}
+
+/** Manages workspace connections (with host-only secrets), schema caching, read-only queries, EXPLAIN plans, and dry-run mutation proposals. */
+export class SequelController {
+  private readonly registry = new AdapterRegistry();
+  private readonly discoveredCache = new Map<string, { folder: string; connections: ConnectionSecret[]; at: number }>();
+  private readonly schemaCache = new Map<string, SchemaInfo>();
+  private readonly lastQueries = new Map<string, { sql: string; connectionId: string; result: QueryResult }>();
+  private readonly lastExplains = new Map<string, { sql: string; connectionId: string; plan: ExplainPlan }>();
+  private readonly lastErrors = new Map<string, string | null>();
+  private readonly connErrors = new Map<string, string | null>();
+  private readonly loadingWorkspaces = new Set<string>();
+
+  async close(): Promise<void> {
+    await this.registry.closeAll();
+  }
+
+  private readMeta(storage: CanvasPluginStorage): PersistedTabMeta {
+    const raw = storage.get(STATE_KEY);
+    if (!raw || typeof raw !== "object") return emptyMeta();
+    const s = raw as Partial<PersistedTabMeta>;
+    return {
+      activeConnectionId: typeof s.activeConnectionId === "string" ? s.activeConnectionId : null,
+      readOnlyOverrides: s.readOnlyOverrides && typeof s.readOnlyOverrides === "object" ? { ...s.readOnlyOverrides } : {},
+      proposals: Array.isArray(s.proposals) ? s.proposals : [],
+      history: Array.isArray(s.history) ? s.history : [],
+    };
+  }
+
+  private writeMeta(storage: CanvasPluginStorage, meta: PersistedTabMeta) {
+    storage.set(STATE_KEY, {
+      ...meta,
+      proposals: meta.proposals.slice(0, MAX_PROPOSALS),
+      history: meta.history.slice(0, MAX_HISTORY),
+    });
+  }
+
+  private readSecrets(storage: CanvasPluginStorage): PersistedSecrets {
+    const raw = storage.get(SECRETS_KEY);
+    if (!raw || typeof raw !== "object") return { manualConnections: [] };
+    const s = raw as Partial<PersistedSecrets>;
+    return {
+      manualConnections: Array.isArray(s.manualConnections) ? s.manualConnections : [],
+    };
+  }
+
+  private writeSecrets(storage: CanvasPluginStorage, secrets: PersistedSecrets) {
+    storage.set(SECRETS_KEY, secrets);
+  }
+
+  private discoveredFor(workspaceId: string, workspaceFolder: string, forceRefresh = false): ConnectionSecret[] {
+    const cached = this.discoveredCache.get(workspaceId);
+    if (!forceRefresh && cached && cached.folder === workspaceFolder && Date.now() - cached.at < 30_000) {
+      return cached.connections;
+    }
+    const connections = discoverWorkspaceConnections(workspaceFolder);
+    this.discoveredCache.set(workspaceId, { folder: workspaceFolder, connections, at: Date.now() });
+    return connections;
+  }
+
+  /** Returns all host-only connection secrets for a workspace (discovered + manual), applying read-only overrides. */
+  private allSecrets(workspaceId: string, workspaceFolder: string, storage: CanvasPluginStorage, forceDiscover = false): ConnectionSecret[] {
+    const meta = this.readMeta(storage);
+    const manual = this.readSecrets(storage).manualConnections;
+    const discovered = this.discoveredFor(workspaceId, workspaceFolder, forceDiscover);
+    const merged = [...manual, ...discovered];
+    return merged.map((c) => {
+      const forcedRo = isMiradorStateFile(c.filePath);
+      const override = meta.readOnlyOverrides[c.id];
+      return {
+        ...c,
+        readOnly: forcedRo ? true : override !== undefined ? override : Boolean(c.readOnly),
+      };
+    });
+  }
+
+  listConnections(workspaceId: string, workspaceFolder: string, storage: CanvasPluginStorage, forceDiscover = false): ConnectionPublic[] {
+    return this.allSecrets(workspaceId, workspaceFolder, storage, forceDiscover).map((c) =>
+      toPublicConnection(c, this.connErrors.get(`${workspaceId}:${c.id}`) ?? null),
+    );
+  }
+
+  resolveConnection(
+    workspaceId: string,
+    workspaceFolder: string,
+    storage: CanvasPluginStorage,
+    connectionIdOrName?: string,
+  ): ConnectionSecret {
+    const all = this.allSecrets(workspaceId, workspaceFolder, storage);
+    if (all.length === 0) {
+      throw new Error(
+        "No database connections found in this workspace. Add a connection in the Sequel tab or place a .sqlite file, .env DATABASE_URL, or docker-compose.yml in the workspace.",
+      );
+    }
+    if (connectionIdOrName?.trim()) {
+      const needle = connectionIdOrName.trim().toLowerCase();
+      const match =
+        all.find((c) => c.id.toLowerCase() === needle) ??
+        all.find((c) => c.name.toLowerCase() === needle) ??
+        all.find((c) => c.name.toLowerCase().includes(needle) || c.dialect === needle);
+      if (!match) {
+        throw new Error(`Database connection "${connectionIdOrName}" not found. Available: ${all.map((c) => `${c.name} (${c.id})`).join(", ")}.`);
+      }
+      return match;
+    }
+    const meta = this.readMeta(storage);
+    const active = meta.activeConnectionId ? all.find((c) => c.id === meta.activeConnectionId) : undefined;
+    return active ?? all[0]!;
+  }
+
+  tabState(workspaceId: string, workspaceName: string, workspaceFolder: string, storage: CanvasPluginStorage): SequelTabState {
+    const meta = this.readMeta(storage);
+    const connections = this.listConnections(workspaceId, workspaceFolder, storage);
+    const activeId =
+      meta.activeConnectionId && connections.some((c) => c.id === meta.activeConnectionId)
+        ? meta.activeConnectionId
+        : connections[0]?.id ?? null;
+
+    const schema = activeId ? this.schemaCache.get(`${workspaceId}:${activeId}`) ?? null : null;
+
+    return {
+      workspaceName,
+      connections,
+      activeConnectionId: activeId,
+      schema,
+      loading: this.loadingWorkspaces.has(workspaceId),
+      lastError: this.lastErrors.get(workspaceId) ?? null,
+      lastQuery: this.lastQueries.get(workspaceId) ?? null,
+      lastExplain: this.lastExplains.get(workspaceId) ?? null,
+      proposals: meta.proposals,
+      history: meta.history,
+    };
+  }
+
+  setActiveConnection(workspaceId: string, storage: CanvasPluginStorage, connectionId: string) {
+    const meta = this.readMeta(storage);
+    meta.activeConnectionId = connectionId;
+    this.writeMeta(storage, meta);
+    this.lastErrors.set(workspaceId, null);
+  }
+
+  setConnectionReadOnly(workspaceId: string, workspaceFolder: string, storage: CanvasPluginStorage, connectionId: string, readOnly: boolean) {
+    const conn = this.resolveConnection(workspaceId, workspaceFolder, storage, connectionId);
+    if (isMiradorStateFile(conn.filePath) && !readOnly) {
+      throw new Error("~/.mirador/state.sqlite is always locked as read-only.");
+    }
+    const meta = this.readMeta(storage);
+    meta.readOnlyOverrides[conn.id] = readOnly;
+    this.writeMeta(storage, meta);
+  }
+
+  addManualConnection(workspaceId: string, storage: CanvasPluginStorage, input: AddConnectionInput): ConnectionPublic {
+    const rawTarget = input.url?.trim() || input.filePath?.trim() || "";
+    const dialect: DbDialect | null = input.dialect ?? (rawTarget ? inferDialectFromTarget(rawTarget) : null);
+    if (!dialect) {
+      throw new Error("Choose a database dialect or provide a connection URL with a scheme (postgres://, mysql://, mariadb://, sqlite://, clickhouse://, duckdb://, libsql://, mssql://).");
+    }
+
+    const isFileDialect = dialect === "sqlite" || dialect === "duckdb";
+    const filePath = isFileDialect
+      ? (input.filePath?.trim() || rawTarget.replace(/^(?:sqlite3?|duckdb|file):\/\//i, ""))
+      : undefined;
+
+    if (isFileDialect && !filePath) {
+      throw new Error(`Provide a file path for ${DIALECT_META[dialect].label}.`);
+    }
+    if (!isFileDialect && !input.url?.trim() && !input.host?.trim()) {
+      throw new Error(`Provide a connection URL or host for ${DIALECT_META[dialect].label}.`);
+    }
+
+    const defaultName =
+      input.name?.trim() ||
+      (filePath ? basename(filePath) : input.database?.trim() ? `${DIALECT_META[dialect].label} (${input.database.trim()})` : `${DIALECT_META[dialect].label} (${input.host || "local"})`);
+
+    const secret: ConnectionSecret = {
+      id: `manual-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      name: defaultName,
+      dialect,
+      source: "manual",
+      ...(input.url?.trim() && !isFileDialect ? { url: input.url.trim() } : {}),
+      ...(filePath ? { filePath } : {}),
+      ...(input.host?.trim() ? { host: input.host.trim() } : {}),
+      ...(typeof input.port === "number" && Number.isFinite(input.port) ? { port: input.port } : {}),
+      ...(input.database?.trim() ? { database: input.database.trim() } : {}),
+      ...(input.username?.trim() ? { username: input.username.trim() } : {}),
+      ...(input.password ? { password: input.password } : {}),
+      ...(input.authToken ? { authToken: input.authToken } : {}),
+      ...(input.tls ? { tls: input.tls } : {}),
+      readOnly: isMiradorStateFile(filePath) ? true : Boolean(input.readOnly),
+    };
+
+    const secrets = this.readSecrets(storage);
+    secrets.manualConnections = [secret, ...secrets.manualConnections];
+    this.writeSecrets(storage, secrets);
+
+    const meta = this.readMeta(storage);
+    meta.activeConnectionId = secret.id;
+    this.writeMeta(storage, meta);
+    this.lastErrors.set(workspaceId, null);
+
+    return toPublicConnection(secret);
+  }
+
+  removeManualConnection(workspaceId: string, storage: CanvasPluginStorage, connectionId: string) {
+    const secrets = this.readSecrets(storage);
+    secrets.manualConnections = secrets.manualConnections.filter((c) => c.id !== connectionId);
+    this.writeSecrets(storage, secrets);
+    this.schemaCache.delete(`${workspaceId}:${connectionId}`);
+    const meta = this.readMeta(storage);
+    if (meta.activeConnectionId === connectionId) meta.activeConnectionId = null;
+    this.writeMeta(storage, meta);
+  }
+
+  async testConnection(
+    workspaceId: string,
+    workspaceFolder: string,
+    storage: CanvasPluginStorage,
+    connectionIdOrName?: string,
+  ): Promise<{ ok: boolean; connection: ConnectionPublic; version?: string; latencyMs: number }> {
+    const conn = this.resolveConnection(workspaceId, workspaceFolder, storage, connectionIdOrName);
+    try {
+      const res = await this.registry.get(conn.dialect).testConnection(conn);
+      this.connErrors.set(`${workspaceId}:${conn.id}`, null);
+      return { ...res, connection: toPublicConnection(conn, null) };
+    } catch (err) {
+      const msg = scrubSecrets(err instanceof Error ? err.message : String(err), conn);
+      this.connErrors.set(`${workspaceId}:${conn.id}`, msg);
+      throw new Error(msg);
+    }
+  }
+
+  async introspectSchema(
+    workspaceId: string,
+    workspaceFolder: string,
+    storage: CanvasPluginStorage,
+    options: { connectionId?: string; forceRefresh?: boolean } = {},
+  ): Promise<{ connection: ConnectionPublic; schema: SchemaInfo }> {
+    const conn = this.resolveConnection(workspaceId, workspaceFolder, storage, options.connectionId);
+    const cacheKey = `${workspaceId}:${conn.id}`;
+    if (!options.forceRefresh) {
+      const cached = this.schemaCache.get(cacheKey);
+      if (cached && Date.now() - cached.fetchedAt < 60_000) {
+        return { connection: toPublicConnection(conn, null), schema: cached };
+      }
+    }
+
+    this.loadingWorkspaces.add(workspaceId);
+    this.lastErrors.set(workspaceId, null);
+    try {
+      const schema = await this.registry.get(conn.dialect).introspectSchema(conn);
+      this.schemaCache.set(cacheKey, schema);
+      this.connErrors.set(cacheKey, null);
+      return { connection: toPublicConnection(conn, null), schema };
+    } catch (err) {
+      const msg = scrubSecrets(err instanceof Error ? err.message : String(err), conn);
+      this.connErrors.set(cacheKey, msg);
+      this.lastErrors.set(workspaceId, msg);
+      throw new Error(msg);
+    } finally {
+      this.loadingWorkspaces.delete(workspaceId);
+    }
+  }
+
+  async runQuery(
+    workspaceId: string,
+    workspaceFolder: string,
+    storage: CanvasPluginStorage,
+    options: { connectionId?: string; sql: string; maxRows?: number; timeoutMs?: number },
+  ): Promise<{ connection: ConnectionPublic; result: QueryResult }> {
+    const conn = this.resolveConnection(workspaceId, workspaceFolder, storage, options.connectionId);
+    const sql = options.sql.trim();
+    if (!sql) throw new Error("Enter a SQL query first.");
+
+    this.loadingWorkspaces.add(workspaceId);
+    this.lastErrors.set(workspaceId, null);
+    try {
+      const result = await this.registry.get(conn.dialect).runReadOnlyQuery(conn, sql, {
+        maxRows: options.maxRows,
+        timeoutMs: options.timeoutMs,
+      });
+      this.connErrors.set(`${workspaceId}:${conn.id}`, null);
+      this.lastQueries.set(workspaceId, { sql, connectionId: conn.id, result });
+
+      const meta = this.readMeta(storage);
+      meta.activeConnectionId = conn.id;
+      meta.history = [
+        {
+          id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          connectionId: conn.id,
+          sql,
+          ranAt: Date.now(),
+          durationMs: result.durationMs,
+          rowCount: result.rowCount,
+        },
+        ...meta.history.filter((h) => h.sql !== sql || h.connectionId !== conn.id),
+      ].slice(0, MAX_HISTORY);
+      this.writeMeta(storage, meta);
+
+      return { connection: toPublicConnection(conn, null), result };
+    } catch (err) {
+      const msg = scrubSecrets(err instanceof Error ? err.message : String(err), conn);
+      this.lastErrors.set(workspaceId, msg);
+      const meta = this.readMeta(storage);
+      meta.history = [
+        {
+          id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          connectionId: conn.id,
+          sql,
+          ranAt: Date.now(),
+          durationMs: 0,
+          rowCount: 0,
+          error: msg,
+        },
+        ...meta.history,
+      ].slice(0, MAX_HISTORY);
+      this.writeMeta(storage, meta);
+      throw new Error(msg);
+    } finally {
+      this.loadingWorkspaces.delete(workspaceId);
+    }
+  }
+
+  async explainQuery(
+    workspaceId: string,
+    workspaceFolder: string,
+    storage: CanvasPluginStorage,
+    options: { connectionId?: string; sql: string; analyze?: boolean },
+  ): Promise<{ connection: ConnectionPublic; plan: ExplainPlan }> {
+    const conn = this.resolveConnection(workspaceId, workspaceFolder, storage, options.connectionId);
+    const sql = options.sql.trim();
+    if (!sql) throw new Error("Provide a SQL query to explain.");
+
+    this.loadingWorkspaces.add(workspaceId);
+    this.lastErrors.set(workspaceId, null);
+    try {
+      const plan = await this.registry.get(conn.dialect).explainQuery(conn, sql, { analyze: options.analyze === true });
+      this.lastExplains.set(workspaceId, { sql, connectionId: conn.id, plan });
+      return { connection: toPublicConnection(conn, null), plan };
+    } catch (err) {
+      const msg = scrubSecrets(err instanceof Error ? err.message : String(err), conn);
+      this.lastErrors.set(workspaceId, msg);
+      throw new Error(msg);
+    } finally {
+      this.loadingWorkspaces.delete(workspaceId);
+    }
+  }
+
+  async proposeMutation(
+    workspaceId: string,
+    workspaceFolder: string,
+    storage: CanvasPluginStorage,
+    options: { connectionId?: string; sql: string; reason: string; maxDiffRows?: number },
+  ): Promise<{ connection: ConnectionPublic; proposal: MutationProposal }> {
+    const conn = this.resolveConnection(workspaceId, workspaceFolder, storage, options.connectionId);
+    if (conn.readOnly) {
+      throw new Error(`Connection "${conn.name}" is locked as read-only. Unlock it in the Sequel tab if you intend to propose mutations.`);
+    }
+    const sql = options.sql.trim();
+    const analysis = analyzeSql(sql);
+    if (analysis.statements.length === 0) throw new Error("Proposal SQL is empty.");
+    if (analysis.isReadOnly) {
+      throw new Error("This SQL appears to be read-only. Use db_query instead of db_propose.");
+    }
+
+    this.loadingWorkspaces.add(workspaceId);
+    this.lastErrors.set(workspaceId, null);
+    try {
+      const dry = await this.registry.get(conn.dialect).dryRunMutation(conn, sql, { maxDiffRows: options.maxDiffRows });
+      const proposal: MutationProposal = {
+        id: `prop-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        connectionId: conn.id,
+        connectionName: conn.name,
+        dialect: conn.dialect,
+        sql,
+        reason: options.reason.trim() || "Proposed database mutation",
+        statementKinds: analysis.kinds,
+        isDdl: analysis.isDdl,
+        dryRunMode: dry.dryRunMode,
+        caveats: dry.caveats,
+        affectedTables: dry.affectedTables,
+        insertedCount: dry.insertedCount,
+        updatedCount: dry.updatedCount,
+        deletedCount: dry.deletedCount,
+        affectedRows: dry.affectedRows,
+        rowDiffs: dry.rowDiffs,
+        truncated: dry.truncated,
+        status: "pending",
+        createdAt: Date.now(),
+      };
+
+      const meta = this.readMeta(storage);
+      meta.proposals = [proposal, ...meta.proposals].slice(0, MAX_PROPOSALS);
+      this.writeMeta(storage, meta);
+      return { connection: toPublicConnection(conn, null), proposal };
+    } catch (err) {
+      const msg = scrubSecrets(err instanceof Error ? err.message : String(err), conn);
+      this.lastErrors.set(workspaceId, msg);
+      throw new Error(msg);
+    } finally {
+      this.loadingWorkspaces.delete(workspaceId);
+    }
+  }
+
+  async applyProposal(
+    workspaceId: string,
+    workspaceFolder: string,
+    storage: CanvasPluginStorage,
+    proposalId: string,
+  ): Promise<{ proposal: MutationProposal; message: string }> {
+    const meta = this.readMeta(storage);
+    const existing = meta.proposals.find((p) => p.id === proposalId);
+    if (!existing) throw new Error(`Proposal "${proposalId}" not found.`);
+    if (existing.status !== "pending") {
+      throw new Error(`Proposal "${proposalId}" is already ${existing.status}.`);
+    }
+
+    const conn = this.resolveConnection(workspaceId, workspaceFolder, storage, existing.connectionId);
+    if (conn.readOnly) {
+      throw new Error(`Connection "${conn.name}" is locked as read-only.`);
+    }
+
+    this.loadingWorkspaces.add(workspaceId);
+    this.lastErrors.set(workspaceId, null);
+    try {
+      const applied = await this.registry.get(conn.dialect).applyMutation(conn, existing.sql);
+      const updated: MutationProposal = {
+        ...existing,
+        status: "applied",
+        resolvedAt: Date.now(),
+        applyError: undefined,
+      };
+      meta.proposals = meta.proposals.map((p) => (p.id === proposalId ? updated : p));
+      this.writeMeta(storage, meta);
+      this.schemaCache.delete(`${workspaceId}:${conn.id}`);
+      return { proposal: updated, message: applied.message };
+    } catch (err) {
+      const msg = scrubSecrets(err instanceof Error ? err.message : String(err), conn);
+      const failed: MutationProposal = {
+        ...existing,
+        status: "failed",
+        resolvedAt: Date.now(),
+        applyError: msg,
+      };
+      meta.proposals = meta.proposals.map((p) => (p.id === proposalId ? failed : p));
+      this.writeMeta(storage, meta);
+      this.lastErrors.set(workspaceId, msg);
+      throw new Error(msg);
+    } finally {
+      this.loadingWorkspaces.delete(workspaceId);
+    }
+  }
+
+  rejectProposal(storage: CanvasPluginStorage, proposalId: string): MutationProposal {
+    const meta = this.readMeta(storage);
+    const existing = meta.proposals.find((p) => p.id === proposalId);
+    if (!existing) throw new Error(`Proposal "${proposalId}" not found.`);
+    if (existing.status !== "pending") return existing;
+    const updated: MutationProposal = {
+      ...existing,
+      status: "rejected",
+      resolvedAt: Date.now(),
+    };
+    meta.proposals = meta.proposals.map((p) => (p.id === proposalId ? updated : p));
+    this.writeMeta(storage, meta);
+    return updated;
+  }
+
+  getProposal(storage: CanvasPluginStorage, proposalId: string): MutationProposal | null {
+    return this.readMeta(storage).proposals.find((p) => p.id === proposalId) ?? null;
+  }
+}
+
+export function summarizeSchemaForAgent(conn: ConnectionPublic, schema: SchemaInfo, filterTables?: string[]): string {
+  const filterSet = filterTables && filterTables.length > 0 ? new Set(filterTables.map((t) => t.toLowerCase())) : null;
+  const tables = filterSet
+    ? schema.tables.filter((t) => filterSet.has(t.name.toLowerCase()) || (t.schema && filterSet.has(`${t.schema}.${t.name}`.toLowerCase())))
+    : schema.tables;
+
+  const lines: string[] = [
+    `Schema for ${conn.name} (${DIALECT_META[schema.dialect].label}${schema.database ? ` · ${schema.database}` : ""}) — ${tables.length} ${tables.length === 1 ? "object" : "objects"}:`,
+  ];
+  for (const t of tables.slice(0, 60)) {
+    const label = t.schema && t.schema !== "main" ? `${t.schema}.${t.name}` : t.name;
+    const est = typeof t.rowEstimate === "number" ? ` (~${t.rowEstimate} rows)` : "";
+    const cols = t.columns
+      .map((c) => `${c.name}:${c.type}${c.primaryKey ? "[PK]" : ""}${c.nullable ? "?" : ""}`)
+      .join(", ");
+    lines.push(`- ${t.kind === "view" ? "VIEW " : ""}${label}${est}: ${cols}`);
+    for (const fk of t.foreignKeys) {
+      lines.push(`  FK ${fk.column} → ${fk.refSchema ? `${fk.refSchema}.` : ""}${fk.refTable}.${fk.refColumn}`);
+    }
+  }
+  if (tables.length > 60) lines.push(`... (${tables.length - 60} more tables; pass tables: [...] to focus)`);
+  return lines.join("\n");
+}
+
+export function summarizeQueryForAgent(conn: ConnectionPublic, result: QueryResult): string {
+  const lines: string[] = [
+    `${conn.name} (${DIALECT_META[conn.dialect].label}): ${result.rowCount} row(s) in ${result.durationMs}ms${result.truncated ? " [truncated]" : ""}`,
+  ];
+  if (result.columns.length > 0) {
+    lines.push(`Columns: ${result.columns.map((c) => c.name).join(", ")}`);
+  }
+  const preview = result.rows.slice(0, 20);
+  if (preview.length > 0) {
+    lines.push(JSON.stringify(preview, null, 2).slice(0, 4500));
+    if (result.rows.length > 20) lines.push(`... (${result.rows.length - 20} more rows visible in the canvas table)`);
+  }
+  return lines.join("\n");
+}
+
+export function summarizeExplainForAgent(conn: ConnectionPublic, plan: ExplainPlan): string {
+  const lines: string[] = [
+    `EXPLAIN (${DIALECT_META[plan.dialect].label}${plan.analyzed ? ", ANALYZE" : ""}) on ${conn.name}:`,
+  ];
+  if (typeof plan.totalCost === "number") lines.push(`Total cost: ${plan.totalCost.toFixed(2)}`);
+  if (typeof plan.executionTimeMs === "number") lines.push(`Execution time: ${plan.executionTimeMs.toFixed(2)}ms`);
+  if (plan.warnings.length > 0) {
+    lines.push(`Warnings:\n${plan.warnings.map((w) => `- ${w}`).join("\n")}`);
+  }
+  const walk = (nodes: ExplainPlan["root"], depth: number) => {
+    for (const n of nodes) {
+      const pad = "  ".repeat(depth);
+      const meta = [
+        n.relation ? `on ${n.relation}` : "",
+        n.index ? `via ${n.index}` : "",
+        typeof n.cost === "number" ? `cost=${n.cost.toFixed(1)}` : "",
+        typeof n.actualRows === "number" ? `actual=${n.actualRows}` : typeof n.estimatedRows === "number" ? `est=${n.estimatedRows}` : "",
+      ]
+        .filter(Boolean)
+        .join(" · ");
+      lines.push(`${pad}- ${n.operation}${meta ? ` (${meta})` : ""}${n.detail ? ` — ${n.detail}` : ""}`);
+      walk(n.children, depth + 1);
+    }
+  };
+  walk(plan.root, 0);
+  return lines.join("\n");
+}
+
+export function summarizeProposalForAgent(proposal: MutationProposal): string {
+  const lines: string[] = [
+    `Published mutation proposal ${proposal.id} on ${proposal.connectionName} (${DIALECT_META[proposal.dialect].label}) for user approval on the canvas:`,
+    `- Dry-run mode: ${proposal.dryRunMode}`,
+    `- Statements: ${proposal.statementKinds.join(", ")}${proposal.isDdl ? " [DDL]" : ""}`,
+    `- Affected tables: ${proposal.affectedTables.join(", ") || "(none detected)"}`,
+    `- Row diff summary: +${proposal.insertedCount} inserted, ~${proposal.updatedCount} updated, -${proposal.deletedCount} deleted (${proposal.affectedRows} total affected)`,
+  ];
+  for (const c of proposal.caveats) lines.push(`- Note: ${c}`);
+  lines.push("Waiting for the user to click Apply or Reject on the canvas card. Nothing has been committed yet.");
+  return lines.join("\n");
+}

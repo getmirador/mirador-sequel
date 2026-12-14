@@ -1,0 +1,44 @@
+# Sequel Architecture
+
+## Goal
+
+Bring visual multi-database exploration, strictly read-only SQL querying, EXPLAIN plan analysis, and transactional dry-run mutation approvals to Mirador with zero native driver compilation.
+
+## Architecture
+
+```
+Workspace Databases (SQLite / DuckDB / PostgreSQL / MySQL / MariaDB / ClickHouse / LibSQL / MSSQL)
+        │
+        ▼
+  Discovery & Credential Isolation (sequel/discovery.ts, sequel/model.ts)
+  - Magic-header verified local .sqlite/.db and .duckdb files
+  - .env DATABASE_URL, TURSO_DATABASE_URL + token, PG*, MYSQL_* variables
+  - docker-compose.yml service parsing via Bun.YAML.parse
+  - Host-only secrets: passwords & tokens redacted from UI state, canvas cards, tool output & errors
+  - Automatic read-only lock on ~/.mirador/state.sqlite
+        │
+        ▼
+  Multi-DB Adapter Layer (sequel/drivers/)
+  - BunSqlAdapter (Bun.SQL): PostgreSQL (+ CockroachDB/Supabase/Neon), MySQL (+ TiDB/PlanetScale), MariaDB
+  - SqliteAdapter (bun:sqlite): readonly reads, temp-copy dry-run diffs
+  - ClickHouseAdapter (fetch HTTP JSON): readonly=1 reads, system.tables introspection, EXPLAIN PLAN
+  - LibSqlAdapter (fetch Hrana v2): Bearer-authenticated Turso/LibSQL queries & schema
+  - DuckDbAdapter (duckdb CLI): -readonly JSON queries & temp-copy dry-run diffs
+  - MssqlAdapter (lazy pure-JS tedious): SQL Server / Azure SQL + BEGIN TRAN...ROLLBACK TRAN dry-run
+  - SqlGuard (sequel/sql-guard.ts): lexer-aware comment/quote/dollar-quote parser blocking writes in db_query
+  - DiffEngine & ExplainParser: PK-aware before/after row diffs + Postgres/MySQL/SQLite/text plan trees
+        │
+        ▼
+  Sequel Controller & Host Wiring (sequel/controller.ts, host.ts)
+  - workspaceTab: connection bar, schema explorer, SQL editor, Data Grid, ER Graph, EXPLAIN Tree, Proposals
+  - 4 canvas item types: query, schema, explain, proposal (Apply / Reject live actions)
+  - 5 on-demand MCP tools: db_connections, db_schema, db_query, db_explain, db_propose + guide.md
+        │
+        ▼
+  React 19 Canvas View (view/)
+  - Works in both workspaceTab (place="tab") and canvas items (place="canvas")
+  - Sortable/filterable DataGrid with JSON Cell Inspector + CSV/JSON/Markdown export
+  - Interactive SVG ErGraph with FK bezier connectors & multi-select schema handoff
+  - Visual ExplainTree with cost bars & scan bottleneck callouts
+  - ProposalCard with color-coded Before/After row diffs & Apply / Reject approval
+```

@@ -1,0 +1,492 @@
+import type {
+  CanvasActionContext,
+  CanvasHost,
+  CanvasToolContext,
+  PluginBackgroundContext,
+  PluginItem,
+  WorkspaceTabContext,
+} from "./mirador/api.ts";
+import {
+  SequelController,
+  summarizeExplainForAgent,
+  summarizeProposalForAgent,
+  summarizeQueryForAgent,
+  summarizeSchemaForAgent,
+} from "./sequel/controller.ts";
+import {
+  DIALECT_META,
+  formatSchemaForPrompt,
+  type DbDialect,
+  type SequelCanvasItemData,
+} from "./sequel/model.ts";
+
+const controller = new SequelController();
+let bgContext: PluginBackgroundContext | null = null;
+
+const VALID_DIALECTS = new Set<DbDialect>(["postgres", "mysql", "mariadb", "sqlite", "clickhouse", "duckdb", "libsql", "mssql"]);
+
+function asDialect(value: unknown): DbDialect | undefined {
+  return typeof value === "string" && VALID_DIALECTS.has(value as DbDialect) ? (value as DbDialect) : undefined;
+}
+
+function asStringArray(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const items = value.filter((v): v is string => typeof v === "string" && v.trim() !== "");
+  return items.length > 0 ? items : undefined;
+}
+
+function workspaceHandle(workspaceId: string): { storage: WorkspaceTabContext["storage"]; changed: () => void } | null {
+  if (!bgContext) return null;
+  try {
+    const ctx = bgContext.inWorkspace(workspaceId);
+    return { storage: ctx.storage, changed: () => ctx.changed() };
+  } catch {
+    return null;
+  }
+}
+
+function notifyWorkspace(workspaceId: string) {
+  workspaceHandle(workspaceId)?.changed();
+}
+
+function workspaceStorageOf(workspaceId: string, fallback: CanvasToolContext["storage"]) {
+  return workspaceHandle(workspaceId)?.storage ?? fallback;
+}
+
+function syncProposalAcrossItems(context: CanvasActionContext<SequelCanvasItemData>, proposalId: string, updated: SequelCanvasItemData) {
+  for (const existing of context.items()) {
+    if (existing.data.kind === "proposal" && existing.data.proposal.id === proposalId) {
+      context.change(existing.id, { data: updated });
+    }
+  }
+}
+
+const host: CanvasHost<SequelCanvasItemData> = {
+  guidance: {
+    summary:
+      "multi-database SQL workbench (PostgreSQL, MySQL, MariaDB, SQLite, ClickHouse, DuckDB, LibSQL/Turso, SQL Server), interactive ER schema graphs, read-only queries, EXPLAIN plans, and transactional dry-run row-diff approvals; when inspecting schemas, querying databases, optimizing SQL, or proposing data/schema changes.",
+    instructions:
+      "Sequel discovers workspace databases (.sqlite/.duckdb files, .env URLs, docker-compose services) and connects across PostgreSQL, MySQL, MariaDB, SQLite, ClickHouse, DuckDB, LibSQL/Turso, and SQL Server while keeping credentials host-only. Start with db_connections or db_schema to see tables, columns, and foreign keys; run strictly read-only SELECTs with db_query; inspect bottlenecks with db_explain; and ALWAYS propose writes/DDL through db_propose, which dry-runs inside BEGIN…ROLLBACK (or on a SQLite/DuckDB copy) and publishes a before/after row-diff card for the user to Apply or Reject. Call plugin_guide({ plugin: \"sequel\" }) for full guidance.",
+    often:
+      "When the user asks about database tables, data rows, query performance, or data fixes, use Sequel's db_schema, db_query, db_explain, and db_propose tools so results render visually on the canvas instead of ASCII tables.",
+  },
+
+  items: {
+    query: {
+      icon: "▦",
+      placement: "page",
+      opensWithRoom: { setting: "open-items" },
+      outcome: (data) =>
+        data.kind === "query"
+          ? `${data.result.rowCount} ${data.result.rowCount === 1 ? "row" : "rows"} · ${data.result.durationMs}ms`
+          : undefined,
+    },
+    schema: {
+      icon: "◫",
+      placement: "page",
+      opensWithRoom: { setting: "open-items" },
+      outcome: (data) =>
+        data.kind === "schema"
+          ? `${data.schema.tables.length} ${data.schema.tables.length === 1 ? "table" : "tables"} · ${DIALECT_META[data.dialect].badge}`
+          : undefined,
+    },
+    explain: {
+      icon: "⑂",
+      placement: "page",
+      opensWithRoom: { setting: "open-items" },
+      outcome: (data) => {
+        if (data.kind !== "explain") return undefined;
+        const parts: string[] = [];
+        if (typeof data.plan.totalCost === "number") parts.push(`cost ${data.plan.totalCost.toFixed(1)}`);
+        if (data.plan.warnings.length > 0) parts.push(`${data.plan.warnings.length} warn`);
+        return parts.join(" · ") || DIALECT_META[data.dialect].badge;
+      },
+    },
+    proposal: {
+      icon: "±",
+      placement: "page",
+      opensWithRoom: { setting: "open-items" },
+      outcome: (data) => {
+        if (data.kind !== "proposal") return undefined;
+        const p = data.proposal;
+        if (p.status !== "pending") return p.status;
+        const delta = `+${p.insertedCount} ~${p.updatedCount} -${p.deletedCount}`;
+        return `pending · ${delta}`;
+      },
+    },
+  },
+
+  tools: {
+    db_connections: {
+      description:
+        "List all auto-discovered and manually saved database connections in this workspace (SQLite, PostgreSQL, MySQL, MariaDB, ClickHouse, DuckDB, LibSQL/Turso, SQL Server). Credentials are always redacted.",
+      input: {
+        type: "object",
+        properties: {
+          refresh: { type: "boolean", description: "Re-scan the workspace for .sqlite/.duckdb files, .env variables, and docker-compose services." },
+        },
+      },
+      async run(rawInput, context) {
+        const input = (rawInput ?? {}) as Record<string, unknown>;
+        const wsStorage = workspaceStorageOf(context.workspace.id, context.storage);
+        const list = controller.listConnections(context.workspace.id, context.workspace.folder, wsStorage, input.refresh === true);
+        if (input.refresh === true) notifyWorkspace(context.workspace.id);
+        if (list.length === 0) {
+          return "No database connections found in this workspace. Ask the user to add one in the Sequel tab (supports PostgreSQL, MySQL, MariaDB, SQLite, ClickHouse, DuckDB, LibSQL/Turso, and SQL Server).";
+        }
+        const lines = [`Database connections in ${context.workspace.name} (${list.length}):`];
+        for (const c of list) {
+          lines.push(
+            `- ${c.name} [id=${c.id}] · ${DIALECT_META[c.dialect].label} · ${c.redactedTarget} · source=${c.source}${c.readOnly ? " · READ-ONLY" : ""}`,
+          );
+        }
+        return lines.join("\n");
+      },
+    },
+
+    db_schema: {
+      description:
+        "Introspect database schemas, tables, views, columns, primary keys, foreign keys, indexes, and row estimates. Publishes an interactive ER schema diagram on the canvas.",
+      input: {
+        type: "object",
+        properties: {
+          connection: { type: "string", description: "Optional connection ID, name, or dialect (defaults to active workspace connection)." },
+          tables: { type: "array", items: { type: "string" }, description: "Optional table names to focus on in the summary and ER diagram." },
+          refresh: { type: "boolean", description: "Bypass cached schema and re-introspect the database." },
+          publish: { type: "boolean", description: "Publish an interactive ER diagram on the canvas (default true)." },
+        },
+      },
+      async run(rawInput, context) {
+        const input = (rawInput ?? {}) as Record<string, unknown>;
+        const wsStorage = workspaceStorageOf(context.workspace.id, context.storage);
+        const focusTables = asStringArray(input.tables);
+        const { connection, schema } = await controller.introspectSchema(context.workspace.id, context.workspace.folder, wsStorage, {
+          connectionId: typeof input.connection === "string" ? input.connection : undefined,
+          forceRefresh: input.refresh === true,
+        });
+        notifyWorkspace(context.workspace.id);
+
+        if (input.publish !== false) {
+          context.publish({
+            type: "schema",
+            title: `Schema · ${connection.name}`,
+            data: {
+              kind: "schema",
+              connectionId: connection.id,
+              connectionName: connection.name,
+              dialect: connection.dialect,
+              schema,
+              focusTables,
+              createdAt: Date.now(),
+            },
+          });
+        }
+        return summarizeSchemaForAgent(connection, schema, focusTables);
+      },
+    },
+
+    db_query: {
+      description:
+        "Execute a strictly read-only SQL query (SELECT, WITH ... SELECT, SHOW, DESCRIBE, PRAGMA) against any configured database with row caps and read-only transaction enforcement. Publishes a sortable/filterable result table card on the canvas.",
+      command: { description: "Run a read-only SQL query and show the table on the canvas (e.g. sql=SELECT * FROM users LIMIT 20)" },
+      input: {
+        type: "object",
+        required: ["sql"],
+        properties: {
+          sql: { type: "string", description: "Read-only SQL query to execute." },
+          connection: { type: "string", description: "Optional connection ID, name, or dialect." },
+          maxRows: { type: "number", description: "Maximum rows to return (default 200, max 1000)." },
+          title: { type: "string", description: "Optional short title for the canvas result card." },
+        },
+      },
+      async run(rawInput, context) {
+        const input = (rawInput ?? {}) as Record<string, unknown>;
+        const sql = typeof input.sql === "string" ? input.sql : "";
+        if (!sql.trim()) throw new Error("sql is required.");
+        const wsStorage = workspaceStorageOf(context.workspace.id, context.storage);
+        const { connection, result } = await controller.runQuery(context.workspace.id, context.workspace.folder, wsStorage, {
+          connectionId: typeof input.connection === "string" ? input.connection : undefined,
+          sql,
+          maxRows: typeof input.maxRows === "number" ? input.maxRows : undefined,
+        });
+        notifyWorkspace(context.workspace.id);
+
+        const title = typeof input.title === "string" && input.title.trim() ? input.title.trim() : `Query · ${connection.name}`;
+        context.publish({
+          type: "query",
+          title,
+          data: {
+            kind: "query",
+            connectionId: connection.id,
+            connectionName: connection.name,
+            dialect: connection.dialect,
+            sql,
+            result,
+            createdAt: Date.now(),
+          },
+        });
+        return summarizeQueryForAgent(connection, result);
+      },
+    },
+
+    db_explain: {
+      description:
+        "Run EXPLAIN (or safe read-only EXPLAIN ANALYZE on SELECTs) to inspect query execution plans, scan costs, index usage, and full-table scan warnings, and publish a visual plan tree to the canvas.",
+      input: {
+        type: "object",
+        required: ["sql"],
+        properties: {
+          sql: { type: "string", description: "Read-only SQL query to explain." },
+          connection: { type: "string", description: "Optional connection ID, name, or dialect." },
+          analyze: { type: "boolean", description: "Run EXPLAIN ANALYZE inside a read-only transaction (PostgreSQL)." },
+        },
+      },
+      async run(rawInput, context) {
+        const input = (rawInput ?? {}) as Record<string, unknown>;
+        const sql = typeof input.sql === "string" ? input.sql : "";
+        if (!sql.trim()) throw new Error("sql is required.");
+        const wsStorage = workspaceStorageOf(context.workspace.id, context.storage);
+        const { connection, plan } = await controller.explainQuery(context.workspace.id, context.workspace.folder, wsStorage, {
+          connectionId: typeof input.connection === "string" ? input.connection : undefined,
+          sql,
+          analyze: input.analyze === true,
+        });
+        notifyWorkspace(context.workspace.id);
+
+        context.publish({
+          type: "explain",
+          title: `Explain · ${connection.name}`,
+          data: {
+            kind: "explain",
+            connectionId: connection.id,
+            connectionName: connection.name,
+            dialect: connection.dialect,
+            sql,
+            plan,
+            createdAt: Date.now(),
+          },
+        });
+        return summarizeExplainForAgent(connection, plan);
+      },
+    },
+
+    db_propose: {
+      description:
+        "Propose a database write or DDL migration (INSERT, UPDATE, DELETE, CREATE, ALTER, DROP). Executes a safe dry-run inside BEGIN…ROLLBACK (Postgres/MySQL/MariaDB/MSSQL) or on an isolated temp copy (SQLite/DuckDB) to compute exact before/after row diffs without committing anything, and publishes an Apply/Reject approval card on the canvas.",
+      input: {
+        type: "object",
+        required: ["sql", "reason"],
+        properties: {
+          sql: { type: "string", description: "Write or DDL SQL statement(s) to preview and propose." },
+          reason: { type: "string", description: "Short plain-English explanation of why this change is proposed." },
+          connection: { type: "string", description: "Optional connection ID, name, or dialect." },
+          maxDiffRows: { type: "number", description: "Maximum before/after diff rows to capture (default 100)." },
+        },
+      },
+      async run(rawInput, context) {
+        const input = (rawInput ?? {}) as Record<string, unknown>;
+        const sql = typeof input.sql === "string" ? input.sql : "";
+        const reason = typeof input.reason === "string" ? input.reason : "";
+        if (!sql.trim()) throw new Error("sql is required.");
+        const wsStorage = workspaceStorageOf(context.workspace.id, context.storage);
+        const { proposal } = await controller.proposeMutation(context.workspace.id, context.workspace.folder, wsStorage, {
+          connectionId: typeof input.connection === "string" ? input.connection : undefined,
+          sql,
+          reason,
+          maxDiffRows: typeof input.maxDiffRows === "number" ? input.maxDiffRows : undefined,
+        });
+        notifyWorkspace(context.workspace.id);
+
+        context.publish({
+          type: "proposal",
+          title: `Proposal · ${proposal.affectedTables[0] ?? proposal.connectionName}`,
+          data: {
+            kind: "proposal",
+            proposal,
+          },
+        });
+        return summarizeProposalForAgent(proposal);
+      },
+    },
+  },
+
+  async action(item: PluginItem<SequelCanvasItemData>, rawAction: unknown, context: CanvasActionContext<SequelCanvasItemData>) {
+    const action = (rawAction ?? {}) as Record<string, unknown>;
+    const wsStorage = workspaceStorageOf(context.workspace.id, context.storage);
+
+    switch (action.type) {
+      case "apply-proposal": {
+        if (item.data.kind !== "proposal") throw new Error("Not a proposal item.");
+        const proposalId = item.data.proposal.id;
+        const { proposal, message } = await controller.applyProposal(
+          context.workspace.id,
+          context.workspace.folder,
+          wsStorage,
+          proposalId,
+        );
+        const nextData: SequelCanvasItemData = { kind: "proposal", proposal };
+        syncProposalAcrossItems(context, proposalId, nextData);
+        notifyWorkspace(context.workspace.id);
+        await context.prompt(`Applied SQL proposal \`${proposalId}\` on **${proposal.connectionName}**: ${message}`);
+        return { proposal, message };
+      }
+      case "reject-proposal": {
+        if (item.data.kind !== "proposal") throw new Error("Not a proposal item.");
+        const proposalId = item.data.proposal.id;
+        const proposal = controller.rejectProposal(wsStorage, proposalId);
+        const nextData: SequelCanvasItemData = { kind: "proposal", proposal };
+        syncProposalAcrossItems(context, proposalId, nextData);
+        notifyWorkspace(context.workspace.id);
+        const note = typeof action.note === "string" && action.note.trim() ? ` Reason: ${action.note.trim()}` : "";
+        await context.prompt(`Rejected SQL proposal \`${proposalId}\` on **${proposal.connectionName}**.${note}`);
+        return { proposal };
+      }
+      case "ask-agent": {
+        const text = typeof action.text === "string" ? action.text.trim() : "";
+        if (!text) throw new Error("Message is empty.");
+        await context.prompt(text);
+        return { ok: true };
+      }
+      default:
+        throw new Error(`Unknown Sequel item action: ${String(action.type)}`);
+    }
+  },
+
+  workspaceTab: {
+    state(context: WorkspaceTabContext) {
+      return controller.tabState(context.workspace.id, context.workspace.name, context.workspace.folder, context.storage);
+    },
+
+    async action(rawAction: unknown, context: WorkspaceTabContext) {
+      const action = (rawAction ?? {}) as Record<string, unknown>;
+      const wsId = context.workspace.id;
+      const wsFolder = context.workspace.folder;
+
+      const withRefresh = async <T>(fn: () => Promise<T>): Promise<T> => {
+        context.changed();
+        try {
+          return await fn();
+        } finally {
+          context.changed();
+        }
+      };
+
+      switch (action.type) {
+        case "refresh-connections": {
+          const list = controller.listConnections(wsId, wsFolder, context.storage, true);
+          context.changed();
+          return { connections: list };
+        }
+        case "select-connection": {
+          const connectionId = String(action.connectionId ?? "");
+          controller.setActiveConnection(wsId, context.storage, connectionId);
+          context.changed();
+          return { ok: true };
+        }
+        case "add-connection": {
+          const created = controller.addManualConnection(wsId, context.storage, {
+            name: typeof action.name === "string" ? action.name : undefined,
+            dialect: asDialect(action.dialect),
+            url: typeof action.url === "string" ? action.url : undefined,
+            filePath: typeof action.filePath === "string" ? action.filePath : undefined,
+            host: typeof action.host === "string" ? action.host : undefined,
+            port: typeof action.port === "number" ? action.port : typeof action.port === "string" && action.port.trim() ? Number(action.port) : undefined,
+            database: typeof action.database === "string" ? action.database : undefined,
+            username: typeof action.username === "string" ? action.username : undefined,
+            password: typeof action.password === "string" ? action.password : undefined,
+            authToken: typeof action.authToken === "string" ? action.authToken : undefined,
+            tls: action.tls === "disable" || action.tls === "prefer" || action.tls === "require" ? action.tls : undefined,
+            readOnly: action.readOnly === true,
+          });
+          context.changed();
+          return created;
+        }
+        case "remove-connection": {
+          controller.removeManualConnection(wsId, context.storage, String(action.connectionId ?? ""));
+          context.changed();
+          return { ok: true };
+        }
+        case "set-readonly": {
+          controller.setConnectionReadOnly(wsId, wsFolder, context.storage, String(action.connectionId ?? ""), action.readOnly === true);
+          context.changed();
+          return { ok: true };
+        }
+        case "test-connection": {
+          return withRefresh(async () => {
+            return controller.testConnection(
+              wsId,
+              wsFolder,
+              context.storage,
+              typeof action.connectionId === "string" ? action.connectionId : undefined,
+            );
+          });
+        }
+        case "load-schema": {
+          return withRefresh(async () => {
+            return controller.introspectSchema(wsId, wsFolder, context.storage, {
+              connectionId: typeof action.connectionId === "string" ? action.connectionId : undefined,
+              forceRefresh: action.forceRefresh === true,
+            });
+          });
+        }
+        case "run-query": {
+          return withRefresh(async () => {
+            return controller.runQuery(wsId, wsFolder, context.storage, {
+              connectionId: typeof action.connectionId === "string" ? action.connectionId : undefined,
+              sql: String(action.sql ?? ""),
+              maxRows: typeof action.maxRows === "number" ? action.maxRows : undefined,
+            });
+          });
+        }
+        case "explain-query": {
+          return withRefresh(async () => {
+            return controller.explainQuery(wsId, wsFolder, context.storage, {
+              connectionId: typeof action.connectionId === "string" ? action.connectionId : undefined,
+              sql: String(action.sql ?? ""),
+              analyze: action.analyze === true,
+            });
+          });
+        }
+        case "propose-mutation": {
+          return withRefresh(async () => {
+            return controller.proposeMutation(wsId, wsFolder, context.storage, {
+              connectionId: typeof action.connectionId === "string" ? action.connectionId : undefined,
+              sql: String(action.sql ?? ""),
+              reason: typeof action.reason === "string" ? action.reason : "User dry-run preview",
+            });
+          });
+        }
+        case "apply-proposal": {
+          return withRefresh(async () => {
+            return controller.applyProposal(wsId, wsFolder, context.storage, String(action.proposalId ?? ""));
+          });
+        }
+        case "reject-proposal": {
+          const proposal = controller.rejectProposal(context.storage, String(action.proposalId ?? ""));
+          context.changed();
+          return { proposal };
+        }
+        case "format-schema-prompt": {
+          const { connection, schema } = await controller.introspectSchema(wsId, wsFolder, context.storage, {
+            connectionId: typeof action.connectionId === "string" ? action.connectionId : undefined,
+          });
+          const names = asStringArray(action.tableNames);
+          const chosen = names
+            ? schema.tables.filter((t) => names.includes(t.name) || (t.schema && names.includes(`${t.schema}.${t.name}`)))
+            : schema.tables.slice(0, 12);
+          return {
+            text: formatSchemaForPrompt(connection.name, connection.dialect, chosen, typeof action.note === "string" ? action.note : undefined),
+          };
+        }
+        default:
+          throw new Error(`Unknown Sequel tab action: ${String(action.type)}`);
+      }
+    },
+  },
+
+  background(context: PluginBackgroundContext) {
+    bgContext = context;
+  },
+};
+
+export default host;

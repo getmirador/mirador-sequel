@@ -1,0 +1,193 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { BunSqlAdapter } from "../sequel/drivers/bun-sql.ts";
+import type { ConnectionSecret } from "../sequel/model.ts";
+
+const RUN_PG = process.env.SEQUEL_DOCKER_TESTS === "1" || process.env.SEQUEL_DOCKER_PG === "1";
+const RUN_MYSQL = process.env.SEQUEL_DOCKER_TESTS === "1" || process.env.SEQUEL_DOCKER_MYSQL === "1";
+
+async function waitUntilReady(fn: () => Promise<unknown>, timeoutMs = 45_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  let lastErr: unknown;
+  while (Date.now() < deadline) {
+    try {
+      await fn();
+      return;
+    } catch (err) {
+      lastErr = err;
+      await new Promise((r) => setTimeout(r, 700));
+    }
+  }
+  throw lastErr ?? new Error("Timed out waiting for container database.");
+}
+
+async function runDocker(args: string[]): Promise<string> {
+  const proc = Bun.spawn(["docker", ...args], { stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+  const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+  if (code !== 0) throw new Error(`docker ${args.join(" ")} failed: ${err.trim()}`);
+  return out.trim();
+}
+
+describe.skipIf(!RUN_PG)("Sequel live Docker PostgreSQL integration", () => {
+  const pgName = `sequel-test-pg-${Date.now()}`;
+  const pgPort = 25432;
+  const pgAdapter = new BunSqlAdapter("postgres");
+  const pgImage = process.env.SEQUEL_PG_IMAGE || "postgres:16-alpine";
+
+  const pgConn: ConnectionSecret = {
+    id: "docker-pg",
+    name: "Docker Postgres",
+    dialect: "postgres",
+    source: "manual",
+    url: `postgres://sequel:sequelpw@127.0.0.1:${pgPort}/sequeldb`,
+  };
+
+  beforeAll(async () => {
+    await runDocker([
+      "run",
+      "-d",
+      "--rm",
+      "--name",
+      pgName,
+      "-e",
+      "POSTGRES_USER=sequel",
+      "-e",
+      "POSTGRES_PASSWORD=sequelpw",
+      "-e",
+      "POSTGRES_DB=sequeldb",
+      "-p",
+      `127.0.0.1:${pgPort}:5432`,
+      pgImage,
+    ]);
+    await waitUntilReady(() => pgAdapter.testConnection(pgConn), 45_000);
+  }, 60_000);
+
+  afterAll(async () => {
+    await pgAdapter.close();
+    await runDocker(["rm", "-f", pgName]).catch(() => {});
+  });
+
+  test(
+    "PostgreSQL: schema + FKs, read-only enforcement, EXPLAIN ANALYZE JSON, and BEGIN...ROLLBACK dry-run diff + apply",
+    async () => {
+      await pgAdapter.applyMutation(
+        pgConn,
+        `CREATE TABLE accounts (id SERIAL PRIMARY KEY, email TEXT NOT NULL UNIQUE, tier TEXT NOT NULL);
+         CREATE TABLE invoices (id SERIAL PRIMARY KEY, account_id INT NOT NULL REFERENCES accounts(id), amount INT NOT NULL);
+         INSERT INTO accounts (email, tier) VALUES ('a@test.io', 'free'), ('b@test.io', 'pro');
+         INSERT INTO invoices (account_id, amount) VALUES (1, 1500), (2, 4900);`,
+      );
+
+      const schema = await pgAdapter.introspectSchema(pgConn);
+      const invoices = schema.tables.find((t) => t.name === "invoices")!;
+      expect(invoices.foreignKeys.some((fk) => fk.column === "account_id" && fk.refTable === "accounts")).toBe(true);
+      expect(invoices.columns.find((c) => c.name === "id")?.primaryKey).toBe(true);
+
+      // Read-only query works and blocks writes
+      const qr = await pgAdapter.runReadOnlyQuery(pgConn, "SELECT email, tier FROM accounts ORDER BY id");
+      expect(qr.rowCount).toBe(2);
+      await expect(pgAdapter.runReadOnlyQuery(pgConn, "DELETE FROM accounts")).rejects.toThrow();
+
+      // EXPLAIN ANALYZE JSON parses cleanly
+      const plan = await pgAdapter.explainQuery(pgConn, "SELECT * FROM invoices WHERE account_id = 1", { analyze: true });
+      expect(plan.analyzed).toBe(true);
+      expect(plan.root.length).toBe(1);
+      expect(typeof plan.executionTimeMs).toBe("number");
+
+      // Dry-run BEGIN...ROLLBACK captures exact diff WITHOUT mutating live Postgres!
+      const dry = await pgAdapter.dryRunMutation(pgConn, "UPDATE accounts SET tier = 'enterprise' WHERE email = 'a@test.io'");
+      expect(dry.dryRunMode).toBe("transaction-rollback");
+      expect(dry.updatedCount).toBe(1);
+      expect(dry.rowDiffs[0]?.changedColumns).toEqual(["tier"]);
+
+      const stillFree = await pgAdapter.runReadOnlyQuery(pgConn, "SELECT tier FROM accounts WHERE email = 'a@test.io'");
+      expect(stillFree.rows[0]?.tier).toBe("free");
+
+      // Real Apply commits cleanly
+      await pgAdapter.applyMutation(pgConn, "UPDATE accounts SET tier = 'enterprise' WHERE email = 'a@test.io'");
+      const nowEnterprise = await pgAdapter.runReadOnlyQuery(pgConn, "SELECT tier FROM accounts WHERE email = 'a@test.io'");
+      expect(nowEnterprise.rows[0]?.tier).toBe("enterprise");
+    },
+    30_000,
+  );
+});
+
+describe.skipIf(!RUN_MYSQL)("Sequel live Docker MySQL integration", () => {
+  const myName = `sequel-test-my-${Date.now()}`;
+  const myPort = 23306;
+  const myAdapter = new BunSqlAdapter("mysql");
+  const myImage = process.env.SEQUEL_MYSQL_IMAGE || "mysql:8.4";
+
+  const myConn: ConnectionSecret = {
+    id: "docker-my",
+    name: "Docker MySQL",
+    dialect: "mysql",
+    source: "manual",
+    url: `mysql://sequel:sequelpw@127.0.0.1:${myPort}/sequeldb`,
+  };
+
+  beforeAll(async () => {
+    await runDocker([
+      "run",
+      "-d",
+      "--rm",
+      "--name",
+      myName,
+      "-e",
+      "MYSQL_ROOT_PASSWORD=rootpw",
+      "-e",
+      "MYSQL_USER=sequel",
+      "-e",
+      "MYSQL_PASSWORD=sequelpw",
+      "-e",
+      "MYSQL_DATABASE=sequeldb",
+      "-p",
+      `127.0.0.1:${myPort}:3306`,
+      myImage,
+    ]);
+    await waitUntilReady(() => myAdapter.testConnection(myConn), 90_000);
+  }, 120_000);
+
+  afterAll(async () => {
+    await myAdapter.close();
+    await runDocker(["rm", "-f", myName]).catch(() => {});
+  });
+
+  test(
+    "MySQL: schema + FKs, read-only queries, EXPLAIN JSON, DML BEGIN...ROLLBACK dry-run, and DDL auto-commit safeguard",
+    async () => {
+      await myAdapter.applyMutation(
+        myConn,
+        `CREATE TABLE teams (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(64) NOT NULL, seats INT NOT NULL);
+         CREATE TABLE members (id INT AUTO_INCREMENT PRIMARY KEY, team_id INT NOT NULL, handle VARCHAR(64) NOT NULL, FOREIGN KEY (team_id) REFERENCES teams(id));
+         INSERT INTO teams (name, seats) VALUES ('core', 5), ('growth', 10);
+         INSERT INTO members (team_id, handle) VALUES (1, 'alice');`,
+      );
+
+      const schema = await myAdapter.introspectSchema(myConn);
+      const members = schema.tables.find((t) => t.name === "members")!;
+      expect(members.foreignKeys.some((fk) => fk.column === "team_id" && fk.refTable === "teams")).toBe(true);
+      expect(members.columns.find((c) => c.name === "id")?.primaryKey).toBe(true);
+
+      const qr = await myAdapter.runReadOnlyQuery(myConn, "SELECT name, seats FROM teams ORDER BY id");
+      expect(qr.rowCount).toBe(2);
+
+      const plan = await myAdapter.explainQuery(myConn, "SELECT * FROM members WHERE team_id = 1");
+      expect(plan.root.length).toBeGreaterThan(0);
+
+      // DML dry-run rolls back cleanly without changing live MySQL!
+      const dryDml = await myAdapter.dryRunMutation(myConn, "UPDATE teams SET seats = 25 WHERE name = 'core'");
+      expect(dryDml.dryRunMode).toBe("transaction-rollback");
+      expect(dryDml.updatedCount).toBe(1);
+      expect(dryDml.rowDiffs[0]?.changedColumns).toEqual(["seats"]);
+
+      const stillFive = await myAdapter.runReadOnlyQuery(myConn, "SELECT seats FROM teams WHERE name = 'core'");
+      expect(Number(stillFive.rows[0]?.seats)).toBe(5);
+
+      // DDL dry-run refuses to execute against MySQL (auto-commit safety!)
+      const dryDdl = await myAdapter.dryRunMutation(myConn, "ALTER TABLE teams ADD COLUMN region VARCHAR(32)");
+      expect(dryDdl.dryRunMode).toBe("preview-only");
+      expect(dryDdl.caveats.some((c) => c.includes("implicitly commits DDL"))).toBe(true);
+    },
+    30_000,
+  );
+});

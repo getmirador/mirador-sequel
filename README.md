@@ -1,0 +1,35 @@
+# Sequel for Mirador
+
+A [Mirador](https://github.com/sodre90/mirador) plugin bringing a **multi-database SQL workbench**, **interactive ER schema graph**, **visual EXPLAIN tree**, and **transactional dry-run row-diff approvals** right beside your coding agent.
+
+## Supported Databases
+
+| Engine | Discovery / URL Schemes | Driver |
+| --- | --- | --- |
+| **PostgreSQL** (+ CockroachDB, Supabase, Neon) | `postgres://`, `postgresql://`, `cockroachdb://`, `.env` `PG*`, `docker-compose.yml` | Native `Bun.SQL` |
+| **MySQL** (+ TiDB, PlanetScale) | `mysql://`, `mysql2://`, `.env` `MYSQL_*`, `docker-compose.yml` | Native `Bun.SQL` |
+| **MariaDB** | `mariadb://`, `docker-compose.yml` | Native `Bun.SQL` |
+| **SQLite** | `sqlite://`, `.sqlite`, `.sqlite3`, `.db` (magic-header verified) | Native `bun:sqlite` |
+| **ClickHouse** | `clickhouse://`, `clickhouses://`, `docker-compose.yml` | Native HTTP JSON API |
+| **DuckDB** | `duckdb://`, `.duckdb`, `.ddb` | Local `duckdb` CLI |
+| **LibSQL / Turso** | `libsql://` + `TURSO_AUTH_TOKEN` | Native Hrana v2 HTTP API |
+| **SQL Server / Azure SQL** | `mssql://`, `sqlserver://`, `docker-compose.yml` | Pure-JS `tedious` (lazy) |
+
+## Features
+
+- **Zero-config discovery & host-only credentials:** Scans your workspace for SQLite/DuckDB files, `.env` URLs/variables, and `docker-compose.yml` services. Passwords and auth tokens stay strictly on the host and are redacted from UI state, canvas cards, MCP outputs, and error messages.
+- **SQL Workbench tab:** Schema Explorer sidebar, SQL editor (`⌘↵` to run, `⌘⇧↵` to EXPLAIN), sortable/filterable Data Grid with JSON Cell Inspector and CSV/JSON/Markdown copy, interactive SVG ER diagram with foreign-key connectors, visual EXPLAIN tree with full-scan warnings, and pending Proposals queue.
+- **Strictly read-only agent tools (`plugin_load`):**
+  - `db_connections`, `db_schema`, `db_query` (also `/sequel:db_query`), and `db_explain` run strictly read-only with lexer-level SQL guards and DB-level read-only transactions.
+- **Safe transactional write approvals (`db_propose`):**
+  - Dry-runs proposed `INSERT`/`UPDATE`/`DELETE`/`DDL` statements inside `BEGIN…ROLLBACK` (PostgreSQL, MySQL/MariaDB DML, SQL Server) or on an isolated temp copy (SQLite, DuckDB), capturing exact before/after row diffs and publishing an **Apply / Reject** approval card on the canvas.
+
+## Developing
+
+```bash
+bun install
+bun run typecheck
+bun run test
+SEQUEL_DOCKER_TESTS=1 bun test tests/docker-pg-mysql.test.ts   # optional live Docker PG + MySQL tests
+bun run build
+```
