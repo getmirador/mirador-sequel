@@ -443,9 +443,9 @@ const host: CanvasHost<SequelCanvasItemData> = {
           return { ok: true };
         }
         case "add-connection": {
-          const created = controller.addManualConnection(context.storage, wsFolder, connectionInputOf(action));
+          const saved = controller.addManualConnection(wsId, wsFolder, context.storage, connectionInputOf(action));
           context.changed();
-          return created;
+          return saved;
         }
         case "test-new-connection":
           return controller.testUnsavedConnection(wsFolder, connectionInputOf(action));

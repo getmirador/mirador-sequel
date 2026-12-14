@@ -14,6 +14,7 @@ import {
   type MutationProposal,
   type QueryHistoryEntry,
   type QueryResult,
+  type SavedConnection,
   type SchemaInfo,
   type SequelTabState,
 } from "./model.ts";
@@ -114,6 +115,13 @@ function connectionFromInput(input: AddConnectionInput, id: string, workspaceFol
     ...(input.tls ? { tls: input.tls } : {}),
     readOnly: isMiradorStateFile(filePath) ? true : Boolean(input.readOnly),
   };
+}
+
+function sameDatabase(a: ConnectionSecret, b: ConnectionSecret): boolean {
+  if (a.dialect !== b.dialect) return false;
+  if (a.filePath || b.filePath) return a.filePath === b.filePath;
+  if (a.url || b.url) return a.url === b.url && a.authToken === b.authToken;
+  return a.host === b.host && a.port === b.port && a.database === b.database && a.username === b.username && a.password === b.password;
 }
 
 function uniqueId(prefix: string): string {
@@ -290,17 +298,26 @@ export class SequelController {
     this.writeMeta(storage, meta);
   }
 
-  addManualConnection(storage: CanvasPluginStorage, workspaceFolder: string, input: AddConnectionInput): ConnectionPublic {
-    const secret = connectionFromInput(input, uniqueId("manual"), workspaceFolder);
-    const secrets = this.readSecrets(storage);
-    secrets.manualConnections = [secret, ...secrets.manualConnections];
-    this.writeSecrets(storage, secrets);
+  addManualConnection(workspaceId: string, workspaceFolder: string, storage: CanvasPluginStorage, input: AddConnectionInput): SavedConnection {
+    const typed = connectionFromInput(input, uniqueId("manual"), workspaceFolder);
+    const listed = this.allSecrets(workspaceId, workspaceFolder, storage).find((conn) => sameDatabase(conn, typed));
+    if (!listed) {
+      const secrets = this.readSecrets(storage);
+      secrets.manualConnections = [typed, ...secrets.manualConnections];
+      this.writeSecrets(storage, secrets);
+    }
+    const locksListed = Boolean(listed && typed.readOnly && !listed.readOnly);
+    const chosen = listed ? { ...listed, readOnly: listed.readOnly || typed.readOnly } : typed;
 
     const meta = this.readMeta(storage);
-    meta.activeConnectionId = secret.id;
+    meta.activeConnectionId = chosen.id;
+    if (locksListed) meta.readOnlyOverrides[chosen.id] = true;
     this.writeMeta(storage, meta);
 
-    return toPublicConnection(secret);
+    return {
+      connection: toPublicConnection(chosen, this.connErrors.get(`${workspaceId}:${chosen.id}`) ?? null),
+      alreadyListed: Boolean(listed),
+    };
   }
 
   async testUnsavedConnection(workspaceFolder: string, input: AddConnectionInput): Promise<{ ok: boolean; version?: string; latencyMs: number }> {

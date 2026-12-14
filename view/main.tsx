@@ -7,6 +7,7 @@ import {
   type ConnectionPublic,
   type DbDialect,
   type MutationProposal,
+  type SavedConnection,
   type SequelCanvasItemData,
   type SequelTabState,
   type TableInfo,
@@ -73,10 +74,10 @@ function WorkspaceTabApp() {
     }
   }, []);
 
-  const handleConnectionSaved = (connection: ConnectionPublic) => {
+  const handleConnectionSaved = ({ connection, alreadyListed }: SavedConnection) => {
     setShowAddConn(false);
     setBannerError(null);
-    setInfoNotice(`Saved ${connection.name}.`);
+    setInfoNotice(alreadyListed ? `${connection.name} was already listed, so it's selected now.` : `Saved ${connection.name}.`);
   };
 
   const handleTestConnection = async () => {

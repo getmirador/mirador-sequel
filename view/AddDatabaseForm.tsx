@@ -1,5 +1,5 @@
 import { useState, type KeyboardEvent } from "react";
-import { DIALECT_META, inferDialectFromTarget, type ConnectionPublic, type DbDialect } from "../sequel/model.ts";
+import { DIALECT_META, inferDialectFromTarget, type DbDialect, type SavedConnection } from "../sequel/model.ts";
 import { errorText, sendAction } from "./bridge.ts";
 import { TextWithCode } from "./TextWithCode.tsx";
 
@@ -13,7 +13,7 @@ interface FormStatus {
 }
 
 interface AddDatabaseFormProps {
-  onSaved(connection: ConnectionPublic): void;
+  onSaved(saved: SavedConnection): void;
   onClose(): void;
 }
 
@@ -105,7 +105,7 @@ export function AddDatabaseForm({ onSaved, onClose }: AddDatabaseFormProps) {
   const save = async () => {
     setStatus({ tone: "busy", text: "Saving…" });
     try {
-      onSaved(await sendAction<ConnectionPublic>({ type: "add-connection", ...connectionInput() }));
+      onSaved(await sendAction<SavedConnection>({ type: "add-connection", ...connectionInput() }));
     } catch (err) {
       setStatus({ tone: "error", text: errorText(err) });
     }

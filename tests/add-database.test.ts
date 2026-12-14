@@ -1,13 +1,13 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { WorkspaceTabContext } from "../mirador/api.ts";
 import host from "../host.ts";
 import { SequelController } from "../sequel/controller.ts";
 import type { AdapterRegistry } from "../sequel/drivers/index.ts";
-import type { ConnectionPublic, SequelTabState } from "../sequel/model.ts";
+import type { SavedConnection, SequelTabState } from "../sequel/model.ts";
 import { openWorkspaceTab } from "./fakes.ts";
 
 describe("adding a database in the Sequel tab", () => {
@@ -25,7 +25,8 @@ describe("adding a database in the Sequel tab", () => {
   });
 
   const tabAction = (tab: WorkspaceTabContext, action: Record<string, unknown>) => Promise.resolve(host.workspaceTab!.action!(action, tab));
-  const connectionCount = async (tab: WorkspaceTabContext) => ((await host.workspaceTab!.state(tab)) as SequelTabState).connections.length;
+  const tabState = async (tab: WorkspaceTabContext) => (await host.workspaceTab!.state(tab)) as SequelTabState;
+  const connectionCount = async (tab: WorkspaceTabContext) => (await tabState(tab)).connections.length;
 
   test("tests a database without saving it, finding a relative file in the workspace folder", async () => {
     const tab = openWorkspaceTab({ id: "ws-add-test", name: "Notes", folder: dir });
@@ -44,12 +45,54 @@ describe("adding a database in the Sequel tab", () => {
     expect(existsSync(join(dir, "typo.sqlite"))).toBe(false);
   });
 
-  test("saves a relative file path as the file in the workspace folder", async () => {
-    const tab = openWorkspaceTab({ id: "ws-add-save", name: "Notes", folder: dir });
+  test("saves a relative file path as the file it points at from the workspace folder", async () => {
+    const workspaceFolder = join(dir, "app");
+    mkdirSync(workspaceFolder, { recursive: true });
+    const tab = openWorkspaceTab({ id: "ws-add-save", name: "App", folder: workspaceFolder });
 
-    const saved = (await tabAction(tab, { type: "add-connection", dialect: "sqlite", filePath: "notes.sqlite" })) as ConnectionPublic;
+    const saved = (await tabAction(tab, { type: "add-connection", dialect: "sqlite", filePath: "../notes.sqlite" })) as SavedConnection;
 
-    expect(saved.redactedTarget).toBe(join(dir, "notes.sqlite"));
+    expect(saved.alreadyListed).toBe(false);
+    expect(saved.connection.redactedTarget).toBe(join(dir, "notes.sqlite"));
+    expect((await tabState(tab)).activeConnectionId).toBe(saved.connection.id);
+  });
+
+  test("adding a database that's already listed selects it instead of listing it twice", async () => {
+    const tab = openWorkspaceTab({ id: "ws-add-again", name: "Notes", folder: dir });
+    const discovered = (await tabState(tab)).connections.find((connection) => connection.name === "notes.sqlite")!;
+    const before = await connectionCount(tab);
+
+    const saved = (await tabAction(tab, { type: "add-connection", dialect: "sqlite", filePath: "notes.sqlite", name: "Notes again" })) as SavedConnection;
+
+    expect(saved.alreadyListed).toBe(true);
+    expect(saved.connection.id).toBe(discovered.id);
+    expect(await connectionCount(tab)).toBe(before);
+    expect((await tabState(tab)).activeConnectionId).toBe(discovered.id);
+  });
+
+  test("asking for Read-only on a database that's already listed locks the listed one", async () => {
+    const tab = openWorkspaceTab({ id: "ws-add-lock", name: "Notes", folder: dir });
+
+    const saved = (await tabAction(tab, { type: "add-connection", dialect: "sqlite", filePath: "notes.sqlite", readOnly: true })) as SavedConnection;
+    const unlockedAgain = (await tabAction(tab, { type: "add-connection", dialect: "sqlite", filePath: "notes.sqlite" })) as SavedConnection;
+
+    expect(saved.alreadyListed).toBe(true);
+    expect(saved.connection.readOnly).toBe(true);
+    expect(unlockedAgain.connection.readOnly).toBe(true);
+    expect((await tabState(tab)).connections.find((connection) => connection.id === saved.connection.id)?.readOnly).toBe(true);
+  });
+
+  test("a server URL that's already listed is chosen, but one with another password is saved anew", async () => {
+    const workspaceFolder = join(dir, "env-app");
+    mkdirSync(workspaceFolder, { recursive: true });
+    writeFileSync(join(workspaceFolder, ".env"), "DATABASE_URL=postgres://app:old@127.0.0.1:1/shop\n");
+    const tab = openWorkspaceTab({ id: "ws-add-env", name: "Env", folder: workspaceFolder });
+
+    const sameUrl = (await tabAction(tab, { type: "add-connection", url: "postgres://app:old@127.0.0.1:1/shop" })) as SavedConnection;
+    const newPassword = (await tabAction(tab, { type: "add-connection", url: "postgres://app:new@127.0.0.1:1/shop" })) as SavedConnection;
+
+    expect(sameUrl.alreadyListed).toBe(true);
+    expect(newPassword.alreadyListed).toBe(false);
   });
 
   test("a failed test of a server says where it points, without the typed password", async () => {

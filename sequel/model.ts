@@ -275,6 +275,12 @@ export interface QueryHistoryEntry {
   fromChat?: boolean;
 }
 
+/** What Save in the Add database form did: stored a new connection, or chose the listed one it matches. */
+export interface SavedConnection {
+  connection: ConnectionPublic;
+  alreadyListed: boolean;
+}
+
 export interface SequelTabState {
   workspaceName: string;
   connections: ConnectionPublic[];
