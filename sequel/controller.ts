@@ -458,7 +458,7 @@ export class SequelController {
         connectionName: conn.name,
         dialect: conn.dialect,
         sql,
-        reason: options.reason.trim() || "Proposed database mutation",
+        reason: options.reason.trim(),
         statementKinds: analysis.kinds,
         isDdl: analysis.isDdl,
         dryRunMode: dry.dryRunMode,

@@ -169,7 +169,7 @@ export function ProposalCard({ proposal, busy = false, onApply, onReject }: Prop
           <span className="pill pill-neutral">{modeLabel}</span>
           {proposal.isDdl && <span className="pill pill-warn">DDL</span>}
         </div>
-        <p className="proposal-reason">{proposal.reason}</p>
+        {proposal.reason && <p className="proposal-reason">{proposal.reason}</p>}
       </div>
 
       <pre className="proposal-sql mono">{proposal.sql}</pre>

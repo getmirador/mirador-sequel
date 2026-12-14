@@ -145,7 +145,7 @@ function WorkspaceTabApp() {
   const handleDryRunWrite = async () => {
     if (!activeConn || !sqlText.trim()) return;
     await runAction(
-      { type: "propose-mutation", connectionId: activeConn.id, sql: sqlText, reason: "Interactive dry-run preview from Sequel SQL editor" },
+      { type: "propose-mutation", connectionId: activeConn.id, sql: sqlText },
       () => setActiveTab("proposals"),
     );
   };
@@ -619,9 +619,22 @@ function WorkspaceTabApp() {
   );
 }
 
+const OUTCOME_WORDS: Record<MutationProposal["status"], string> = {
+  pending: "Pending",
+  applied: "Applied",
+  rejected: "Rejected",
+  failed: "Apply failed",
+};
+
+function oneLine(sql: string, maxLength = 80): string {
+  const flat = sql.replace(/\s+/g, " ").trim();
+  return flat.length > maxLength ? `${flat.slice(0, maxLength - 1)}…` : flat;
+}
+
 function resolvedNotice(proposal: MutationProposal): string {
-  const agentHears = proposal.proposedIn ? " The agent that proposed it hears of it once its card shows again." : "";
-  return `Proposal ${proposal.id} is ${proposal.status}.${agentHears}`;
+  const what = (proposal.reason || oneLine(proposal.sql)).replace(/[.;\s]+$/, "");
+  const outcome = `${OUTCOME_WORDS[proposal.status]}: ${what}`;
+  return proposal.proposedIn ? `${outcome}. The agent that proposed it hears of it once its card shows again.` : outcome;
 }
 
 function CanvasItemApp() {

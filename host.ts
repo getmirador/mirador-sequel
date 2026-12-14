@@ -487,7 +487,7 @@ const host: CanvasHost<SequelCanvasItemData> = {
             return controller.proposeMutation(wsId, wsFolder, context.storage, {
               connectionId: typeof action.connectionId === "string" ? action.connectionId : undefined,
               sql: String(action.sql ?? ""),
-              reason: typeof action.reason === "string" ? action.reason : "User dry-run preview",
+              reason: typeof action.reason === "string" ? action.reason : "",
               inTab: true,
             });
           });

@@ -225,4 +225,14 @@ describe("Sequel SQLite end-to-end tools and transactional dry-run diffs", () =>
     expect(prompts).toHaveLength(1);
     expect(proposalOf(published[1]!.data).status).toBe("rejected");
   });
+
+  test("a dry-run started in the Sequel tab carries no made-up reason", async () => {
+    const tab = openWorkspaceTab({ id: "ws-tab-dry-run", name: "Shop", folder: dir });
+    const { proposal } = (await host.workspaceTab!.action!(
+      { type: "propose-mutation", sql: "UPDATE orders SET status = 'shipped' WHERE id = 10" },
+      tab,
+    )) as { proposal: MutationProposal };
+
+    expect(proposal.reason).toBe("");
+  });
 });
