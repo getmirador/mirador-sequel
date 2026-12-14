@@ -745,6 +745,16 @@ button {
 .stat-del { color: light-dark(#b91c1c, #f87171); }
 .proposal-no-rows { padding: 8px 12px; }
 
+.diff-table-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 5px 12px;
+  border-top: 1px solid var(--mirador-border, light-dark(#eceff5, #222733));
+  font-size: 12px;
+}
+.diff-table-name { font-weight: 650; }
 .diff-table-scroll {
   max-height: 260px;
   overflow: auto;

@@ -75,19 +75,19 @@ export function computeTableRowDiffs(
       const aRow = afterMap.get(key);
       if (!aRow) {
         deletedCount++;
-        pushDiff({ kind: "delete", table, key, before: bRow });
+        pushDiff({ kind: "delete", table, key, keyColumns: pkCols, before: bRow });
       } else {
         const changed = rowsEqual(bRow, aRow);
         if (changed.length > 0) {
           updatedCount++;
-          pushDiff({ kind: "update", table, key, before: bRow, after: aRow, changedColumns: changed });
+          pushDiff({ kind: "update", table, key, keyColumns: pkCols, before: bRow, after: aRow, changedColumns: changed });
         }
       }
     }
     for (const [key, aRow] of afterMap) {
       if (!beforeMap.has(key)) {
         insertedCount++;
-        pushDiff({ kind: "insert", table, key, after: aRow });
+        pushDiff({ kind: "insert", table, key, keyColumns: pkCols, after: aRow });
       }
     }
     return { insertedCount, updatedCount, deletedCount, diffs, truncated };

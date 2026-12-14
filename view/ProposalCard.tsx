@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { DIALECT_META, type MutationProposal, type RowDiffEntry } from "../sequel/model.ts";
+import { layoutDiffTables, type DiffTableLayout } from "./diff-columns.ts";
 
 interface ProposalCardProps {
   proposal: MutationProposal;
@@ -15,76 +16,102 @@ function fmtVal(val: unknown): string {
   return s.length > 80 ? `${s.slice(0, 80)}…` : s;
 }
 
-function DiffRowTable({ diffs }: { diffs: RowDiffEntry[] }) {
-  // Collect union of columns across displayed diff rows (up to 10 columns for clean readability)
-  const colSet = new Set<string>();
-  for (const d of diffs) {
-    for (const k of Object.keys(d.before ?? {})) colSet.add(k);
-    for (const k of Object.keys(d.after ?? {})) colSet.add(k);
-  }
-  const cols = Array.from(colSet).slice(0, 12);
+function UnchangedColumnsToggle({ count, shown, onToggle }: { count: number; shown: boolean; onToggle(): void }) {
+  if (count === 0) return null;
+  return (
+    <button type="button" className="btn-ghost btn-xs" onClick={onToggle}>
+      {shown ? "Hide unchanged columns" : `${count} unchanged ${count === 1 ? "column" : "columns"} hidden · Show all`}
+    </button>
+  );
+}
+
+function DiffTable({ layout }: { layout: DiffTableLayout }) {
+  const [showUnchanged, setShowUnchanged] = useState(false);
+  const cols = [...layout.keyColumns, ...layout.changedColumns, ...(showUnchanged ? layout.unchangedColumns : [])];
+  const rowCount = layout.rows.length;
 
   return (
-    <div className="diff-table-scroll">
-      <table className="data-table diff-table">
-        <thead>
-          <tr>
-            <th>Op</th>
-            <th>Table</th>
-            {cols.map((c) => (
-              <th key={c} className="mono">
-                {c}
-              </th>
-            ))}
-          </tr>
-        </thead>
-        <tbody>
-          {diffs.map((d, idx) => {
-            const changedSet = new Set(d.changedColumns ?? []);
-            return (
-              <tr key={idx} className={`diff-row-${d.kind}`}>
-                <td>
-                  <span className={`diff-op-badge op-${d.kind}`}>
-                    {d.kind === "insert" ? "+ INS" : d.kind === "delete" ? "− DEL" : "~ UPD"}
-                  </span>
-                </td>
-                <td className="mono">{d.table}</td>
-                {cols.map((col) => {
-                  if (d.kind === "insert") {
+    <div className="diff-table-block">
+      <div className="diff-table-head">
+        <span className="mono diff-table-name">{layout.table}</span>
+        <span className="muted-text">
+          {rowCount} {rowCount === 1 ? "row" : "rows"}
+        </span>
+        <UnchangedColumnsToggle
+          count={layout.unchangedColumns.length}
+          shown={showUnchanged}
+          onToggle={() => setShowUnchanged((shown) => !shown)}
+        />
+      </div>
+      <div className="diff-table-scroll">
+        <table className="data-table diff-table">
+          <thead>
+            <tr>
+              <th>Op</th>
+              {cols.map((c) => (
+                <th key={c} className="mono">
+                  {c}
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {layout.rows.map((d, idx) => {
+              const changedSet = new Set(d.changedColumns ?? []);
+              return (
+                <tr key={idx} className={`diff-row-${d.kind}`}>
+                  <td>
+                    <span className={`diff-op-badge op-${d.kind}`}>
+                      {d.kind === "insert" ? "+ INS" : d.kind === "delete" ? "− DEL" : "~ UPD"}
+                    </span>
+                  </td>
+                  {cols.map((col) => {
+                    if (d.kind === "insert") {
+                      return (
+                        <td key={col} className="mono cell-ins">
+                          {fmtVal(d.after?.[col])}
+                        </td>
+                      );
+                    }
+                    if (d.kind === "delete") {
+                      return (
+                        <td key={col} className="mono cell-del">
+                          {fmtVal(d.before?.[col])}
+                        </td>
+                      );
+                    }
+                    const changed = changedSet.has(col);
                     return (
-                      <td key={col} className="mono cell-ins">
-                        {fmtVal(d.after?.[col])}
+                      <td key={col} className={`mono ${changed ? "cell-upd" : ""}`}>
+                        {changed ? (
+                          <span>
+                            <span className="val-old">{fmtVal(d.before?.[col])}</span>
+                            <span className="val-arrow"> → </span>
+                            <span className="val-new">{fmtVal(d.after?.[col])}</span>
+                          </span>
+                        ) : (
+                          fmtVal(d.after?.[col] ?? d.before?.[col])
+                        )}
                       </td>
                     );
-                  }
-                  if (d.kind === "delete") {
-                    return (
-                      <td key={col} className="mono cell-del">
-                        {fmtVal(d.before?.[col])}
-                      </td>
-                    );
-                  }
-                  const changed = changedSet.has(col);
-                  return (
-                    <td key={col} className={`mono ${changed ? "cell-upd" : ""}`}>
-                      {changed ? (
-                        <span>
-                          <span className="val-old">{fmtVal(d.before?.[col])}</span>
-                          <span className="val-arrow"> → </span>
-                          <span className="val-new">{fmtVal(d.after?.[col])}</span>
-                        </span>
-                      ) : (
-                        fmtVal(d.after?.[col] ?? d.before?.[col])
-                      )}
-                    </td>
-                  );
-                })}
-              </tr>
-            );
-          })}
-        </tbody>
-      </table>
+                  })}
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
     </div>
+  );
+}
+
+function DiffTables({ diffs }: { diffs: RowDiffEntry[] }) {
+  return (
+    <>
+      {layoutDiffTables(diffs).map((layout) => (
+        <DiffTable key={layout.table} layout={layout} />
+      ))}
+    </>
   );
 }
 
@@ -170,7 +197,7 @@ export function ProposalCard({ proposal, busy = false, onApply, onReject }: Prop
       </div>
 
       {proposal.rowDiffs.length > 0 ? (
-        <DiffRowTable diffs={proposal.rowDiffs} />
+        <DiffTables diffs={proposal.rowDiffs} />
       ) : (
         <div className="muted-text proposal-no-rows">
           {proposal.dryRunMode === "preview-only"

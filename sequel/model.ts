@@ -221,6 +221,7 @@ export interface RowDiffEntry {
   kind: RowChangeKind;
   table: string;
   key?: string;
+  keyColumns?: string[];
   before?: Record<string, unknown>;
   after?: Record<string, unknown>;
   changedColumns?: string[];
