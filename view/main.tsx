@@ -16,6 +16,7 @@ import { ErGraph } from "./ErGraph.tsx";
 import { ExplainTree } from "./ExplainTree.tsx";
 import { ProposalCard } from "./ProposalCard.tsx";
 import { SqlCaption } from "./SqlCaption.tsx";
+import { TextWithCode } from "./TextWithCode.tsx";
 import { useConnectionDraft } from "./useConnectionDraft.ts";
 import viewStyles from "./view.css" with { type: "text" };
 
@@ -58,10 +59,13 @@ function WorkspaceTabApp() {
   );
   const [sqlText, editSql] = useConnectionDraft(activeConn?.id ?? null, state?.drafts);
 
+  const loadSchemaShowingErrorsInSidebar = (connectionId: string, forceRefresh = false) =>
+    sendAction({ type: "load-schema", connectionId, forceRefresh }).catch(() => {});
+
   // Auto-load schema when switching to a connection with no cached schema
   useEffect(() => {
     if (!activeConn || state?.schema || busy) return;
-    sendAction({ type: "load-schema", connectionId: activeConn.id }).catch((err) => setBannerError(errorText(err)));
+    loadSchemaShowingErrorsInSidebar(activeConn.id);
   }, [activeConn?.id]);
 
   const runAction = useCallback(async <T,>(action: Record<string, unknown>, onSuccess?: (res: T) => void) => {
@@ -209,14 +213,14 @@ function WorkspaceTabApp() {
               onChange={(e) => {
                 const nextId = e.target.value;
                 void runAction({ type: "select-connection", connectionId: nextId }).then(() =>
-                  sendAction({ type: "load-schema", connectionId: nextId }).catch((err) => setBannerError(errorText(err))),
+                  loadSchemaShowingErrorsInSidebar(nextId),
                 );
               }}
               aria-label="Active database connection"
             >
               {state.connections.map((c) => (
                 <option key={c.id} value={c.id}>
-                  [{DIALECT_META[c.dialect].badge}] {c.name}
+                  {c.lastError ? "⚠ " : ""}[{DIALECT_META[c.dialect].badge}] {c.name}
                   {c.readOnly ? " (RO)" : ""} — {c.redactedTarget}
                 </option>
               ))}
@@ -365,7 +369,9 @@ function WorkspaceTabApp() {
       )}
       {bannerError && (
         <div className="error-banner">
-          <span>{bannerError}</span>
+          <span>
+            <TextWithCode text={bannerError} />
+          </span>
           <button type="button" className="btn-ghost btn-xs" onClick={() => setBannerError(null)}>
             Dismiss
           </button>
@@ -401,8 +407,19 @@ function WorkspaceTabApp() {
           <div className="schema-list">
             {!activeConn ? (
               <div className="muted-text pad-sm">Add or discover a database to inspect its schema.</div>
+            ) : !state.schema && isBusy ? (
+              <div className="muted-text pad-sm">Loading schema…</div>
+            ) : !state.schema && activeConn.lastError ? (
+              <div className="sidebar-error pad-sm">
+                <p>
+                  <TextWithCode text={activeConn.lastError} />
+                </p>
+                <button type="button" className="btn-secondary btn-xs" onClick={() => void loadSchemaShowingErrorsInSidebar(activeConn.id, true)}>
+                  Try again
+                </button>
+              </div>
             ) : !state.schema ? (
-              <div className="muted-text pad-sm">{isBusy ? "Loading schema…" : "Click ↻ to load schema."}</div>
+              <div className="muted-text pad-sm">Click ↻ to load schema.</div>
             ) : filteredTables.length === 0 ? (
               <div className="muted-text pad-sm">No matching tables.</div>
             ) : (
@@ -637,7 +654,9 @@ function CanvasItemApp() {
     <div className="sequel-shell">
       {bannerError && (
         <div className="error-banner">
-          <span>{bannerError}</span>
+          <span>
+            <TextWithCode text={bannerError} />
+          </span>
           <button type="button" className="btn-ghost btn-xs" onClick={() => setBannerError(null)}>
             Dismiss
           </button>

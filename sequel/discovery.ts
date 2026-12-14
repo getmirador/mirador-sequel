@@ -360,6 +360,7 @@ function discoverDockerCompose(workspaceFolder: string): ConnectionSecret[] {
         dialect,
         source: "docker-compose",
         sourceDetail: `${fileName} · ${svcName}`,
+        composeService: svcName,
         host: "127.0.0.1",
         port,
         database,

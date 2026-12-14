@@ -113,6 +113,7 @@ export interface ConnectionSecret {
   dialect: DbDialect;
   source: ConnectionSource;
   sourceDetail?: string;
+  composeService?: string;
   url?: string;
   filePath?: string;
   host?: string;
@@ -348,10 +349,21 @@ export function redactUrl(rawUrl: string): string {
   }
 }
 
+function passwordInUrl(url: string | undefined): string | undefined {
+  if (!url) return undefined;
+  try {
+    return decodeURIComponent(new URL(url).password) || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** Scrubs known secret strings (passwords, tokens) out of error messages before returning to UI or agents. */
 export function scrubSecrets(text: string, secret?: ConnectionSecret): string {
   let cleaned = redactUrl(text);
-  const sensitive = [secret?.password, secret?.authToken].filter((v): v is string => typeof v === "string" && v.length >= 3);
+  const sensitive = [secret?.password, secret?.authToken, passwordInUrl(secret?.url)].filter(
+    (v): v is string => typeof v === "string" && v.length >= 3,
+  );
   for (const s of sensitive) {
     cleaned = cleaned.split(s).join("••••");
   }

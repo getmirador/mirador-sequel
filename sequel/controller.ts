@@ -6,7 +6,6 @@ import { AdapterRegistry } from "./drivers/index.ts";
 import {
   DIALECT_META,
   inferDialectFromTarget,
-  scrubSecrets,
   toPublicConnection,
   type ConnectionPublic,
   type ConnectionSecret,
@@ -18,6 +17,7 @@ import {
   type SchemaInfo,
   type SequelTabState,
 } from "./model.ts";
+import { describeError } from "./connection-errors.ts";
 import { analyzeSql } from "./sql-guard.ts";
 
 const STATE_KEY = "sequel:workspace-state:v1";
@@ -311,7 +311,7 @@ export class SequelController {
       this.connErrors.set(`${workspaceId}:${conn.id}`, null);
       return { ...res, connection: toPublicConnection(conn, null) };
     } catch (err) {
-      const msg = scrubSecrets(err instanceof Error ? err.message : String(err), conn);
+      const msg = describeError(err, conn);
       this.connErrors.set(`${workspaceId}:${conn.id}`, msg);
       throw new Error(msg);
     }
@@ -340,7 +340,7 @@ export class SequelController {
       this.connErrors.set(cacheKey, null);
       return { connection: toPublicConnection(conn, null), schema };
     } catch (err) {
-      const msg = scrubSecrets(err instanceof Error ? err.message : String(err), conn);
+      const msg = describeError(err, conn);
       this.connErrors.set(cacheKey, msg);
       throw new Error(msg);
     } finally {
@@ -385,7 +385,7 @@ export class SequelController {
 
       return { connection: toPublicConnection(conn, null), result };
     } catch (err) {
-      const msg = scrubSecrets(err instanceof Error ? err.message : String(err), conn);
+      const msg = describeError(err, conn);
       const meta = this.readMeta(storage);
       meta.history = [
         {
@@ -424,7 +424,7 @@ export class SequelController {
       if (tabKey) this.lastExplains.set(tabKey, { sql, connectionId: conn.id, plan });
       return { connection: toPublicConnection(conn, null), plan };
     } catch (err) {
-      const msg = scrubSecrets(err instanceof Error ? err.message : String(err), conn);
+      const msg = describeError(err, conn);
       throw new Error(msg);
     } finally {
       this.endTabRun(tabKey);
@@ -480,7 +480,7 @@ export class SequelController {
       this.writeMeta(storage, meta);
       return { connection: toPublicConnection(conn, null), proposal };
     } catch (err) {
-      const msg = scrubSecrets(err instanceof Error ? err.message : String(err), conn);
+      const msg = describeError(err, conn);
       throw new Error(msg);
     } finally {
       this.endTabRun(tabKey);
@@ -516,7 +516,7 @@ export class SequelController {
       this.schemaCache.delete(`${workspaceId}:${conn.id}`);
       return { proposal: updated, message: applied.message };
     } catch (err) {
-      const msg = scrubSecrets(err instanceof Error ? err.message : String(err), conn);
+      const msg = describeError(err, conn);
       const failed: MutationProposal = {
         ...existing,
         status: "failed",

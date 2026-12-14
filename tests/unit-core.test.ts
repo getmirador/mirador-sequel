@@ -154,6 +154,7 @@ describe("Sequel core helpers, SQL guard, and discovery", () => {
       expect(discovered.find((c) => c.dialect === "mariadb")?.port).toBe(3309);
       expect(discovered.find((c) => c.dialect === "clickhouse")?.port).toBe(8124);
       expect(discovered.find((c) => c.dialect === "mssql")?.port).toBe(1434);
+      expect(discovered.find((c) => c.dialect === "mariadb")?.composeService).toBe("db_maria");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
