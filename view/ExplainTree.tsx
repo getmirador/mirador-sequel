@@ -18,6 +18,7 @@ function ExplainBranch({ node, maxCost, depth }: { node: ExplainNode; maxCost: n
         <div className="exp-node-top">
           <span className="exp-op">{node.operation}</span>
           {node.relation && <span className="exp-rel mono">{node.relation}</span>}
+          {node.alias && <span className="exp-alias mono">as {node.alias}</span>}
           {node.index && <span className="exp-idx mono">via {node.index}</span>}
           <span className="exp-metrics mono">
             {typeof node.actualTimeMs === "number" && <span>{node.actualTimeMs.toFixed(2)}ms</span>}
@@ -38,6 +39,7 @@ function ExplainBranch({ node, maxCost, depth }: { node: ExplainNode; maxCost: n
 
         {node.detail && <div className="exp-detail mono">{node.detail}</div>}
         {node.warning && <div className="exp-warn-line">⚠ {node.warning}</div>}
+        {node.note && <div className="exp-note-line">{node.note}</div>}
       </div>
 
       {node.children.length > 0 && (

@@ -644,6 +644,7 @@ button {
 }
 .exp-op { font-weight: 700; font-size: 12.5px; }
 .exp-rel { color: var(--mirador-accent, #6366f1); font-size: 12px; }
+.exp-alias { color: var(--mirador-muted, light-dark(#6b7280, #9ca3af)); font-size: 11px; }
 .exp-idx { color: light-dark(#15803d, #4ade80); font-size: 11.5px; }
 .exp-metrics {
   margin-left: auto;
@@ -674,6 +675,11 @@ button {
   font-size: 11.5px;
   color: light-dark(#b45309, #fbbf24);
   font-weight: 600;
+}
+.exp-note-line {
+  margin-top: 4px;
+  font-size: 11.5px;
+  color: var(--mirador-muted, light-dark(#4b5563, #a1a7b3));
 }
 .exp-children {
   margin-top: 6px;

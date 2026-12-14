@@ -195,54 +195,87 @@ export function parseMySqlExplain(dialect: "mysql" | "mariadb", rows: Record<str
   };
 }
 
-/** Parses SQLite `EXPLAIN QUERY PLAN` rows (`id`, `parent`, `detail`) into a visual hierarchy. */
-export function parseSqliteExplain(rows: Record<string, unknown>[]): ExplainPlan {
-  const warnings: string[] = [];
+const QUOTED_OR_BARE_NAME = String.raw`(?:[\w$]+|"[^"]+"|\x60[^\x60]+\x60|\[[^\]]+\])`;
+const FROM_OR_JOIN_TABLE = new RegExp(
+  String.raw`\b(?:FROM|JOIN)\s+(${QUOTED_OR_BARE_NAME}(?:\.${QUOTED_OR_BARE_NAME})?)(?=\s+(?:AS\s+)?(${QUOTED_OR_BARE_NAME}))`,
+  "gi",
+);
+const WORDS_THAT_FOLLOW_A_TABLE = new Set([
+  "AS", "CROSS", "EXCEPT", "FULL", "GROUP", "HAVING", "INDEXED", "INNER", "INTERSECT", "JOIN", "LEFT", "LIMIT",
+  "NATURAL", "NOT", "OFFSET", "ON", "ORDER", "OUTER", "RETURNING", "RIGHT", "UNION", "USING", "WHERE", "WINDOW",
+]);
+const SQLITE_TABLE_STEP =
+  /^(SCAN|SEARCH)\s+(?!CONSTANT ROW\b|\d+-ROW VALUES CLAUSE\b)(?:TABLE\s+)?(\S+)(?:\s+AS\s+(\S+))?(?:\s+USING\s+(COVERING\s+)?INDEX\s+([^\s(]+))?\s*(.*)$/i;
+const SQLITE_TEMP_SORT = /USE TEMP B-TREE FOR (?:(?:RIGHT PART|LAST TERM) OF )?(ORDER BY|GROUP BY|DISTINCT)/i;
+
+function unquoteName(name: string): string {
+  return name.replace(/^["\x60[]|["\x60\]]$/g, "");
+}
+
+/** SQLite's plan names a table by its alias (`SCAN o`), so map each FROM or JOIN alias back to its table. */
+function tableAliasesIn(sql: string): Map<string, string> {
+  const aliases = new Map<string, string>();
+  for (const [, qualifiedTable = "", rawAlias = ""] of sql.matchAll(FROM_OR_JOIN_TABLE)) {
+    if (WORDS_THAT_FOLLOW_A_TABLE.has(rawAlias.toUpperCase())) continue;
+    aliases.set(unquoteName(rawAlias), unquoteName(qualifiedTable.split(".").pop() ?? qualifiedTable));
+  }
+  return aliases;
+}
+
+function sqliteStepNote(text: string): string | undefined {
+  const sortedClause = SQLITE_TEMP_SORT.exec(text)?.[1]?.toUpperCase();
+  if (sortedClause) {
+    return `Sorted in a temporary B-tree, which is cheap for small results; an index on the ${sortedClause} columns avoids it.`;
+  }
+  if (/USING AUTOMATIC (?:PARTIAL )?(?:COVERING )?INDEX/i.test(text)) {
+    return "SQLite builds a temporary index for this step on every run; a real index on these columns avoids it.";
+  }
+  return undefined;
+}
+
+type SqliteStep = Omit<ExplainNode, "id" | "children">;
+
+function sqliteStep(text: string, aliases: Map<string, string>): SqliteStep {
+  const tableStep = SQLITE_TABLE_STEP.exec(text);
+  if (!tableStep) return { operation: text, note: sqliteStepNote(text) };
+  const [, rawOperation = "", named = "", legacyAlias, covering, index, rest = ""] = tableStep;
+  const operation = rawOperation.toUpperCase();
+  const relation = legacyAlias ? named : (aliases.get(named) ?? named);
+  const alias = legacyAlias ?? named;
+  const isFullTableScan = operation === "SCAN" && !index && !/INTEGER PRIMARY KEY/i.test(rest);
+  return {
+    operation,
+    relation,
+    alias: alias !== relation ? alias : undefined,
+    index,
+    detail: [covering ? "covering index" : "", rest].filter(Boolean).join(" ") || undefined,
+    warning: isFullTableScan ? `Full table scan on ${relation}` : undefined,
+    note: sqliteStepNote(rest),
+  };
+}
+
+/** Parses SQLite `EXPLAIN QUERY PLAN` rows (`id`, `parent`, `detail`) into a visual hierarchy; `sql` resolves table aliases. */
+export function parseSqliteExplain(rows: Record<string, unknown>[], sql = ""): ExplainPlan {
+  const aliases = tableAliasesIn(sql);
   const byId = new Map<number, ExplainNode>();
   const roots: ExplainNode[] = [];
-
-  for (let i = 0; i < rows.length; i++) {
-    const r = rows[i]!;
-    const id = Number(r.id ?? r.selectid ?? i + 1);
-    const parent = Number(r.parent ?? 0);
-    const detail = String(r.detail ?? Object.values(r).join(" "));
-
-    const scanMatch = /^(SCAN|SEARCH)\s+([^\s]+)(?:\s+USING\s+(?:COVERING\s+)?INDEX\s+([^\s(]+))?/i.exec(detail);
-    let warning: string | undefined;
-    if (/^SCAN\b/i.test(detail) && !/USING (?:COVERING )?INDEX|INTEGER PRIMARY KEY/i.test(detail)) {
-      warning = `Full table scan: ${detail}`;
-      warnings.push(warning);
-    } else if (/USE TEMP B-TREE/i.test(detail)) {
-      warning = `Temporary B-tree required: ${detail}`;
-      warnings.push(warning);
-    }
-
-    const node: ExplainNode = {
-      id: `sq-${id}-${i}`,
-      operation: scanMatch ? scanMatch[1]!.toUpperCase() : detail.split(" ").slice(0, 3).join(" "),
-      relation: scanMatch?.[2],
-      index: scanMatch?.[3],
-      detail,
-      warning,
-      children: [],
-    };
+  const nodes = rows.map((row, position) => {
+    const id = Number(row.id ?? row.selectid ?? position + 1);
+    const parentId = Number(row.parent ?? 0);
+    const text = String(row.detail ?? Object.values(row).join(" "));
+    const node: ExplainNode = { id: `sq-${id}-${position}`, ...sqliteStep(text, aliases), children: [] };
+    const parent = parentId !== id ? byId.get(parentId) : undefined;
+    (parent ? parent.children : roots).push(node);
     byId.set(id, node);
+    return node;
+  });
 
-    const parentNode = byId.get(parent);
-    if (parentNode && parent !== id) {
-      parentNode.children.push(node);
-    } else {
-      roots.push(node);
-    }
-  }
-
-  const rawText = rows.map((r) => String(r.detail ?? JSON.stringify(r))).join("\n");
   return {
     dialect: "sqlite",
     analyzed: false,
-    warnings,
+    warnings: nodes.flatMap((node) => (node.warning ? [node.warning] : [])),
     root: roots,
-    rawText,
+    rawText: rows.map((r) => String(r.detail ?? JSON.stringify(r))).join("\n"),
   };
 }
 

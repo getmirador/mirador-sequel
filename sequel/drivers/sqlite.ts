@@ -210,7 +210,7 @@ export class SqliteAdapter implements DbAdapter {
     const db = openSqlite(filePath, true);
     try {
       const rows = db.query<Record<string, unknown>, []>(`EXPLAIN QUERY PLAN ${targetSql}`).all();
-      return parseSqliteExplain(rows);
+      return parseSqliteExplain(rows, targetSql);
     } finally {
       db.close();
     }

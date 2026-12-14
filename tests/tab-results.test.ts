@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { WorkspaceTabContext } from "../mirador/api.ts";
 import host from "../host.ts";
-import type { SequelTabState } from "../sequel/model.ts";
+import type { ExplainPlan, SequelTabState } from "../sequel/model.ts";
 import { fakeConversation, memoryStorage, openWorkspaceTab } from "./fakes.ts";
 
 describe("what the Sequel tab shows for each connection", () => {
@@ -84,5 +84,21 @@ describe("what the Sequel tab shows for each connection", () => {
     expect((await tabState(tab)).drafts).toEqual({ [alpha]: "SELECT 42", [beta]: "SELECT body FROM notes WHERE id = 1" });
     expect(refreshes).toBe(0);
     expect(tab.storage.get("sequel:workspace-state:v1")).toBeUndefined();
+  });
+
+  test("the tab's plan names an aliased table by its real name", async () => {
+    const tab = openWorkspaceTab({ id: "ws-plan", name: "Notes", folder: dir });
+    const alpha = await connectionIdOf(tab, "alpha.sqlite");
+    const { plan } = (await tabAction(tab, {
+      type: "explain-query",
+      connectionId: alpha,
+      sql: "SELECT n.body FROM notes AS n ORDER BY n.body",
+    })) as { plan: ExplainPlan };
+
+    expect(plan.root.map(({ operation, relation, alias }) => [operation, relation, alias])).toEqual([
+      ["SCAN", "notes", "n"],
+      ["USE TEMP B-TREE FOR ORDER BY", undefined, undefined],
+    ]);
+    expect(plan.warnings).toEqual(["Full table scan on notes"]);
   });
 });

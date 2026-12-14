@@ -182,7 +182,7 @@ export class LibSqlAdapter implements DbAdapter {
     if (!analysis.isReadOnly || analysis.statements.length !== 1) throw new Error("EXPLAIN requires a single read-only query.");
     const targetSql = analysis.statements[0]!.replace(/^EXPLAIN(?:\s+QUERY\s+PLAN)?\s+/i, "");
     const [res] = await execHrana(conn, [`EXPLAIN QUERY PLAN ${targetSql}`]);
-    return { ...parseSqliteExplain(res?.rows ?? []), dialect: "libsql" };
+    return { ...parseSqliteExplain(res?.rows ?? [], targetSql), dialect: "libsql" };
   }
 
   async dryRunMutation(_conn: ConnectionSecret, sql: string): Promise<DryRunResult> {

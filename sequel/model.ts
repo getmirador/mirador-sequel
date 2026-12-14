@@ -196,13 +196,18 @@ export interface ExplainNode {
   id: string;
   operation: string;
   relation?: string;
+  /** The name the query gave the relation, when it differs from the relation's own. */
+  alias?: string;
   index?: string;
   detail?: string;
   cost?: number | null;
   estimatedRows?: number | null;
   actualRows?: number | null;
   actualTimeMs?: number | null;
+  /** A likely bottleneck, also listed in the plan's warnings. */
   warning?: string;
+  /** A hint that isn't a bottleneck. */
+  note?: string;
   children: ExplainNode[];
 }
 

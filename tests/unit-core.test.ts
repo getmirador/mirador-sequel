@@ -192,11 +192,54 @@ describe("Sequel core helpers, SQL guard, and discovery", () => {
     expect(my.warnings.length).toBeGreaterThan(0);
 
     const sq = parseSqliteExplain([{ id: 2, parent: 0, detail: "SCAN orders" }, { id: 3, parent: 0, detail: "USE TEMP B-TREE FOR ORDER BY" }]);
-    expect(sq.warnings.length).toBe(2);
+    expect(sq.warnings).toEqual(["Full table scan on orders"]);
 
     const ch = parseTextExplain("clickhouse", ["Expression (Projection)", "  ReadFromMergeTree (default.events)"]);
     expect(ch.root.length).toBe(1);
     expect(ch.root[0]!.children.length).toBe(1);
+  });
+
+  test("SQLite plans name each table once, by its real name, and keep temp B-trees as notes", () => {
+    const plan = parseSqliteExplain(
+      [
+        { id: 4, parent: 0, detail: "SCAN o" },
+        { id: 6, parent: 0, detail: "SEARCH c USING INTEGER PRIMARY KEY (rowid=?)" },
+        { id: 27, parent: 0, detail: "USE TEMP B-TREE FOR ORDER BY" },
+      ],
+      `SELECT * FROM customers c JOIN orders AS "o" ON o.customer_id = c.id WHERE c.country = 'HU' ORDER BY c.full_name`,
+    );
+    const [scan, search, sort] = plan.root;
+    expect(scan).toMatchObject({ operation: "SCAN", relation: "orders", alias: "o", warning: "Full table scan on orders" });
+    expect(scan?.detail).toBeUndefined();
+    expect(search).toMatchObject({ operation: "SEARCH", relation: "customers", alias: "c", detail: "USING INTEGER PRIMARY KEY (rowid=?)" });
+    expect(search?.warning).toBeUndefined();
+    expect(sort?.operation).toBe("USE TEMP B-TREE FOR ORDER BY");
+    expect(sort?.warning).toBeUndefined();
+    expect(sort?.note).toContain("index on the ORDER BY columns");
+    expect(plan.warnings).toEqual(["Full table scan on orders"]);
+
+    const joinedToUnaliased = parseSqliteExplain(
+      [{ id: 3, parent: 0, detail: "SCAN o" }],
+      "SELECT * FROM customers JOIN orders o ON o.customer_id = customers.id",
+    );
+    expect(joinedToUnaliased.root[0]).toMatchObject({ relation: "orders", alias: "o" });
+  });
+
+  test("SQLite covering indexes, legacy plan rows and constant rows aren't flagged as table scans", () => {
+    const plan = parseSqliteExplain([
+      { id: 1, parent: 0, detail: "SCAN customers USING COVERING INDEX sqlite_autoindex_customers_1" },
+      { id: 2, parent: 0, detail: "SEARCH TABLE orders AS o USING INDEX idx_orders_customer (customer_id=?)" },
+      { id: 3, parent: 0, detail: "SCAN CONSTANT ROW" },
+      { id: 4, parent: 0, detail: "SCAN 3-ROW VALUES CLAUSE" },
+      { id: 5, parent: 0, detail: "SEARCH orders USING AUTOMATIC COVERING INDEX (customer_id=?) LEFT-JOIN" },
+    ]);
+    const [covering, legacy, constant, values, automatic] = plan.root;
+    expect(covering).toMatchObject({ relation: "customers", index: "sqlite_autoindex_customers_1", detail: "covering index" });
+    expect(legacy).toMatchObject({ operation: "SEARCH", relation: "orders", alias: "o", index: "idx_orders_customer", detail: "(customer_id=?)" });
+    expect(constant?.operation).toBe("SCAN CONSTANT ROW");
+    expect(values?.operation).toBe("SCAN 3-ROW VALUES CLAUSE");
+    expect(automatic?.note).toContain("temporary index");
+    expect(plan.warnings).toEqual([]);
   });
 
   test("exports valid Mirador CanvasHost shape with all 5 tools and 4 canvas items", () => {
