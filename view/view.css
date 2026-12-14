@@ -27,10 +27,12 @@ html, body, #root {
 .loading-state, .empty-card {
   display: grid;
   place-items: center;
+  gap: 8px;
   padding: 24px;
   text-align: center;
   color: var(--mirador-muted, light-dark(#6b7280, #9097a6));
 }
+.empty-card p { margin: 0; }
 
 .sequel-shell {
   display: flex;
@@ -90,7 +92,7 @@ button {
   cursor: pointer;
 }
 
-.btn-primary, .btn-secondary, .btn-ghost, .btn-toggle {
+.btn-primary, .btn-secondary, .btn-ghost {
   font-size: 12px;
   font-weight: 600;
   padding: 5px 10px;
@@ -121,21 +123,43 @@ button {
   color: inherit;
 }
 
-.btn-toggle {
-  background: transparent;
-  color: var(--mirador-muted, light-dark(#4b5563, #9ca3af));
-  border-color: var(--mirador-border, light-dark(#cfd6e2, #343b4a));
-}
-.btn-toggle.active {
-  background: light-dark(#eef2ff, #1e1f45);
-  color: light-dark(#4338ca, #a5b4fc);
-  border-color: light-dark(#a5b4fc, #4338ca);
-}
-
 .btn-xs {
   padding: 3px 7px;
   font-size: 11px;
 }
+
+.switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 4px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-size: 11.5px;
+}
+.switch:disabled { opacity: 0.6; cursor: default; }
+.switch-track {
+  position: relative;
+  width: 24px;
+  height: 14px;
+  border-radius: 7px;
+  background: light-dark(#cbd2de, #3a4150);
+  transition: background 0.15s;
+}
+.switch-track::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: #ffffff;
+  transition: transform 0.15s;
+}
+.switch[aria-checked="true"] .switch-track { background: var(--mirador-accent, #4f46e5); }
+.switch[aria-checked="true"] .switch-track::after { transform: translateX(10px); }
 .full-w { width: 100%; }
 
 .seg-group {
@@ -354,6 +378,12 @@ button {
 }
 .welcome-empty h2 { font-size: 16px; margin: 0 0 8px; }
 .welcome-empty p { color: var(--mirador-muted, light-dark(#6b7280, #9ca3af)); margin: 0 0 10px; }
+.welcome-actions {
+  display: flex;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 14px;
+}
 
 /* SQL Editor & Data Grid */
 .query-workspace, .canvas-item-body {

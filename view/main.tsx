@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import type { PluginItem } from "../mirador/api.ts";
 import {
   DIALECT_META,
   qualifiedTableName,
   type ConnectionPublic,
+  type DbDialect,
   type MutationProposal,
   type SequelCanvasItemData,
   type SequelTabState,
@@ -149,6 +150,7 @@ function WorkspaceTabApp() {
 
   const isBusy = busy || state.loading;
   const pendingProposals = state.proposals.filter((p) => p.status === "pending").length;
+  const sharedNames = namesUsedTwice(state.connections.map((c) => c.name));
   const connectionHistory = state.history.filter((entry) => entry.connectionId === activeConn?.id);
   const filteredTables = (state.schema?.tables ?? []).filter((t) => {
     const q = schemaFilter.trim().toLowerCase();
@@ -176,11 +178,17 @@ function WorkspaceTabApp() {
               }}
               aria-label="Active database connection"
             >
-              {state.connections.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.lastError ? "⚠ " : ""}[{DIALECT_META[c.dialect].badge}] {c.name}
-                  {c.readOnly ? " (RO)" : ""} — {c.redactedTarget}
-                </option>
+              {groupedByDialect(state.connections).map(([dialect, connections]) => (
+                <optgroup key={dialect} label={DIALECT_META[dialect].label}>
+                  {connections.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.lastError ? "⚠ " : ""}
+                      {c.name}
+                      {sharedNames.has(c.name) ? ` — ${c.redactedTarget}` : ""}
+                      {c.readOnly ? " · read-only" : ""}
+                    </option>
+                  ))}
+                </optgroup>
               ))}
             </select>
           ) : (
@@ -190,18 +198,19 @@ function WorkspaceTabApp() {
           {activeConn && (
             <>
               <button type="button" className="btn-secondary btn-xs" disabled={isBusy} onClick={() => void handleTestConnection()}>
-                Test
+                Test connection
               </button>
               <button
                 type="button"
-                className={`btn-toggle btn-xs ${activeConn.readOnly ? "active" : ""}`}
+                role="switch"
+                aria-checked={activeConn.readOnly}
+                className="switch"
                 disabled={isBusy}
-                onClick={() =>
-                  void runAction({ type: "set-readonly", connectionId: activeConn.id, readOnly: !activeConn.readOnly })
-                }
-                title="Lock connection as strictly read-only to prevent mutations"
+                onClick={() => void runAction({ type: "set-readonly", connectionId: activeConn.id, readOnly: !activeConn.readOnly })}
+                title="Block dry-runs and writes on this connection"
               >
-                {activeConn.readOnly ? "🔒 Read-only" : "🔓 Read/Write"}
+                <span className="switch-track" aria-hidden="true" />
+                Read-only
               </button>
               {activeConn.source === "manual" && (
                 <button
@@ -224,35 +233,36 @@ function WorkspaceTabApp() {
             className="btn-ghost btn-xs"
             disabled={isBusy}
             onClick={() => void runAction({ type: "refresh-connections" }, () => setInfoNotice("Workspace scanned for databases."))}
-            title="Re-scan workspace for SQLite/DuckDB files, .env URLs, and docker-compose services"
+            title="Look for SQLite and DuckDB files, .env database URLs and docker-compose services in this workspace"
           >
-            ↻ Discover
+            Discover
           </button>
           <button
             type="button"
             className={`btn-secondary btn-xs ${showAddConn ? "active-btn" : ""}`}
+            aria-expanded={showAddConn}
             onClick={() => setShowAddConn((v) => !v)}
           >
-            + Add DB
+            Add database
           </button>
         </div>
 
         {showAddConn && <AddDatabaseForm onSaved={handleConnectionSaved} onClose={() => setShowAddConn(false)} />}
 
         <div className="tabs-row">
-          <div className="seg-group mode-seg" role="tablist">
-            <button type="button" className={activeTab === "query" ? "active" : ""} onClick={() => setActiveTab("query")}>
-              ▦ Query
-            </button>
-            <button type="button" className={activeTab === "er" ? "active" : ""} onClick={() => setActiveTab("er")}>
-              ◫ ER Graph{state.schema ? ` (${state.schema.tables.length})` : ""}
-            </button>
-            <button type="button" className={activeTab === "explain" ? "active" : ""} onClick={() => setActiveTab("explain")}>
-              ⑂ Explain
-            </button>
-            <button type="button" className={activeTab === "proposals" ? "active" : ""} onClick={() => setActiveTab("proposals")}>
-              ± Proposals{pendingProposals > 0 ? ` (${pendingProposals})` : state.proposals.length > 0 ? ` (${state.proposals.length})` : ""}
-            </button>
+          <div className="seg-group mode-seg" role="tablist" aria-label="Workbench views">
+            <WorkbenchTabButton tab="query" activeTab={activeTab} onSelect={setActiveTab}>
+              Query
+            </WorkbenchTabButton>
+            <WorkbenchTabButton tab="er" activeTab={activeTab} onSelect={setActiveTab}>
+              ER graph{state.schema ? ` (${state.schema.tables.length})` : ""}
+            </WorkbenchTabButton>
+            <WorkbenchTabButton tab="explain" activeTab={activeTab} onSelect={setActiveTab}>
+              Explain
+            </WorkbenchTabButton>
+            <WorkbenchTabButton tab="proposals" activeTab={activeTab} onSelect={setActiveTab}>
+              Proposals{pendingProposals > 0 ? ` (${pendingProposals})` : state.proposals.length > 0 ? ` (${state.proposals.length})` : ""}
+            </WorkbenchTabButton>
           </div>
           {activeConn && (
             <span className="muted-text mono target-preview">
@@ -395,14 +405,25 @@ function WorkspaceTabApp() {
         <main className="workbench-main">
           {!activeConn ? (
             <div className="welcome-empty">
-              <h2>Multi-database SQL workbench for Mirador</h2>
+              <h2>Connect a database</h2>
+              <p>Sequel works with PostgreSQL, MySQL, MariaDB, SQLite, ClickHouse, DuckDB, LibSQL / Turso and SQL Server.</p>
               <p>
-                Connect to <strong>PostgreSQL</strong>, <strong>MySQL</strong>, <strong>MariaDB</strong>, <strong>SQLite</strong>,{" "}
-                <strong>ClickHouse</strong>, <strong>DuckDB</strong>, <strong>LibSQL / Turso</strong>, or <strong>SQL Server</strong>.
+                Discover looks in this workspace for SQLite and DuckDB files, database URLs in <code>.env</code> files, and{" "}
+                <code>docker-compose.yml</code> services.
               </p>
-              <p>
-                Click <strong>+ Add DB</strong> above to paste a URL or file path, or click <strong>↻ Discover</strong> to scan <code>.env</code>, <code>docker-compose.yml</code>, and local <code>.sqlite</code>/<code>.duckdb</code> files.
-              </p>
+              <div className="welcome-actions">
+                <button type="button" className="btn-primary" onClick={() => setShowAddConn(true)}>
+                  Add database
+                </button>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  disabled={isBusy}
+                  onClick={() => void runAction({ type: "refresh-connections" }, () => setInfoNotice("Workspace scanned for databases."))}
+                >
+                  Discover databases
+                </button>
+              </div>
             </div>
           ) : activeTab === "query" ? (
             <div className="query-workspace">
@@ -413,7 +434,7 @@ function WorkspaceTabApp() {
                   value={sqlText}
                   onChange={(e) => editSql(e.target.value)}
                   onKeyDown={handleSqlKeyDown}
-                  placeholder="Write SQL here… (⌘Enter to run read-only query, ⌘⇧Enter to EXPLAIN)"
+                  placeholder="Write SQL. ⌘↵ runs it read-only, ⇧⌘↵ explains it."
                   spellCheck={false}
                 />
                 <div className="sql-bar">
@@ -425,7 +446,7 @@ function WorkspaceTabApp() {
                   </button>
                   {activeConn.dialect === "postgres" && (
                     <button type="button" className="btn-ghost btn-xs" disabled={isBusy} onClick={() => void handleExplain(true)}>
-                      Explain Analyze
+                      Explain analyze
                     </button>
                   )}
                   <button
@@ -466,7 +487,7 @@ function WorkspaceTabApp() {
                   <DataGrid result={state.lastQuery.result} sql={state.lastQuery.sql} onAskAgent={(text) => void handleAskAgent(text)} />
                 </>
               ) : (
-                <div className="empty-card">Click any table in the left Schema Explorer or press ⌘Enter to run a read-only query.</div>
+                <div className="empty-card">Click a table on the left to preview it, or write SQL and press ⌘↵ to run it read-only.</div>
               )}
             </div>
           ) : activeTab === "er" ? (
@@ -478,7 +499,12 @@ function WorkspaceTabApp() {
                 onAskAgent={(text) => void handleAskAgent(text)}
               />
             ) : (
-              <div className="empty-card">Click ↻ in the Schema sidebar to introspect tables and render the ER graph.</div>
+              <div className="empty-card">
+                <p>Load the schema to draw the ER graph.</p>
+                <button type="button" className="btn-secondary btn-xs" disabled={isBusy} onClick={() => void loadSchemaShowingErrorsInSidebar(activeConn.id, true)}>
+                  Load schema
+                </button>
+              </div>
             )
           ) : activeTab === "explain" ? (
             state.lastExplain ? (
@@ -519,6 +545,35 @@ function WorkspaceTabApp() {
         </main>
       </div>
     </div>
+  );
+}
+
+function groupedByDialect(connections: ConnectionPublic[]): [DbDialect, ConnectionPublic[]][] {
+  const groups = new Map<DbDialect, ConnectionPublic[]>();
+  connections.forEach((connection) => groups.set(connection.dialect, [...(groups.get(connection.dialect) ?? []), connection]));
+  return [...groups];
+}
+
+function namesUsedTwice(names: string[]): Set<string> {
+  return new Set(names.filter((name, index) => names.indexOf(name) !== index));
+}
+
+function WorkbenchTabButton({
+  tab,
+  activeTab,
+  onSelect,
+  children,
+}: {
+  tab: WorkbenchTab;
+  activeTab: WorkbenchTab;
+  onSelect(tab: WorkbenchTab): void;
+  children: ReactNode;
+}) {
+  const selected = tab === activeTab;
+  return (
+    <button type="button" role="tab" aria-selected={selected} className={selected ? "active" : ""} onClick={() => onSelect(tab)}>
+      {children}
+    </button>
   );
 }
 
