@@ -10,6 +10,7 @@ import {
   SequelController,
   summarizeExplainForAgent,
   summarizeProposalForAgent,
+  summarizeProposalOutcomeForAgent,
   summarizeQueryForAgent,
   summarizeSchemaForAgent,
 } from "./sequel/controller.ts";
@@ -17,6 +18,7 @@ import {
   DIALECT_META,
   formatSchemaForPrompt,
   type DbDialect,
+  type MutationProposal,
   type SequelCanvasItemData,
 } from "./sequel/model.ts";
 
@@ -53,12 +55,46 @@ function workspaceStorageOf(workspaceId: string, fallback: CanvasToolContext["st
   return workspaceHandle(workspaceId)?.storage ?? fallback;
 }
 
-function syncProposalAcrossItems(context: CanvasActionContext<SequelCanvasItemData>, proposalId: string, updated: SequelCanvasItemData) {
+function proposalItemData(proposal: MutationProposal, workspaceId: string): SequelCanvasItemData {
+  return { kind: "proposal", proposal, workspaceId };
+}
+
+function showProposalOnItems(context: CanvasActionContext<SequelCanvasItemData>, proposal: MutationProposal) {
   for (const existing of context.items()) {
-    if (existing.data.kind === "proposal" && existing.data.proposal.id === proposalId) {
-      context.change(existing.id, { data: updated });
+    if (existing.data.kind === "proposal" && existing.data.proposal.id === proposal.id && existing.data.proposal.status !== proposal.status) {
+      context.change(existing.id, { data: proposalItemData(proposal, context.workspace.id) });
     }
   }
+}
+
+function withStoredProposal(data: SequelCanvasItemData): SequelCanvasItemData {
+  if (data.kind !== "proposal" || !data.workspaceId) return data;
+  const storage = workspaceHandle(data.workspaceId)?.storage;
+  const stored = storage ? controller.getProposal(storage, data.proposal.id) : null;
+  return stored && stored.status !== data.proposal.status ? { ...data, proposal: stored } : data;
+}
+
+async function showOutcomeAndTellAgent(
+  context: CanvasActionContext<SequelCanvasItemData>,
+  storage: CanvasToolContext["storage"],
+  proposalId: string,
+  resolvedHere: boolean,
+): Promise<{ proposal: MutationProposal | null }> {
+  const stored = controller.getProposal(storage, proposalId);
+  if (!stored) return { proposal: null };
+  showProposalOnItems(context, stored);
+  const told = controller.claimOutcomeNotice(storage, proposalId, { conversationId: context.conversationId, resolvedHere });
+  if (told) await context.prompt(summarizeProposalOutcomeForAgent(told), { afterTurn: true });
+  return { proposal: stored };
+}
+
+function isPending(storage: CanvasToolContext["storage"], proposalId: string): boolean {
+  return (controller.getProposal(storage, proposalId)?.status ?? "pending") === "pending";
+}
+
+function proposalIdOf(item: PluginItem<SequelCanvasItemData>): string {
+  if (item.data.kind !== "proposal") throw new Error("Not a proposal item.");
+  return item.data.proposal.id;
 }
 
 const host: CanvasHost<SequelCanvasItemData> = {
@@ -113,6 +149,7 @@ const host: CanvasHost<SequelCanvasItemData> = {
         const delta = `+${p.insertedCount} ~${p.updatedCount} -${p.deletedCount}`;
         return `pending · ${delta}`;
       },
+      listed: (item) => withStoredProposal(item.data),
     },
   },
 
@@ -294,16 +331,14 @@ const host: CanvasHost<SequelCanvasItemData> = {
           sql,
           reason,
           maxDiffRows: typeof input.maxDiffRows === "number" ? input.maxDiffRows : undefined,
+          proposedIn: context.caller === "agent" ? context.conversationId : undefined,
         });
         notifyWorkspace(context.workspace.id);
 
         context.publish({
           type: "proposal",
           title: `Proposal · ${proposal.affectedTables[0] ?? proposal.connectionName}`,
-          data: {
-            kind: "proposal",
-            proposal,
-          },
+          data: proposalItemData(proposal, context.workspace.id),
         });
         return summarizeProposalForAgent(proposal);
       },
@@ -316,31 +351,28 @@ const host: CanvasHost<SequelCanvasItemData> = {
 
     switch (action.type) {
       case "apply-proposal": {
-        if (item.data.kind !== "proposal") throw new Error("Not a proposal item.");
-        const proposalId = item.data.proposal.id;
-        const { proposal, message } = await controller.applyProposal(
-          context.workspace.id,
-          context.workspace.folder,
-          wsStorage,
-          proposalId,
-        );
-        const nextData: SequelCanvasItemData = { kind: "proposal", proposal };
-        syncProposalAcrossItems(context, proposalId, nextData);
-        notifyWorkspace(context.workspace.id);
-        await context.prompt(`Applied SQL proposal \`${proposalId}\` on **${proposal.connectionName}**: ${message}`);
-        return { proposal, message };
+        const proposalId = proposalIdOf(item);
+        const resolvedHere = isPending(wsStorage, proposalId);
+        if (resolvedHere) {
+          try {
+            await controller.applyProposal(context.workspace.id, context.workspace.folder, wsStorage, proposalId);
+          } catch (err) {
+            if (controller.getProposal(wsStorage, proposalId)?.status !== "failed") throw err;
+          }
+          notifyWorkspace(context.workspace.id);
+        }
+        return showOutcomeAndTellAgent(context, wsStorage, proposalId, resolvedHere);
       }
       case "reject-proposal": {
-        if (item.data.kind !== "proposal") throw new Error("Not a proposal item.");
-        const proposalId = item.data.proposal.id;
-        const proposal = controller.rejectProposal(wsStorage, proposalId);
-        const nextData: SequelCanvasItemData = { kind: "proposal", proposal };
-        syncProposalAcrossItems(context, proposalId, nextData);
+        const proposalId = proposalIdOf(item);
+        const note = typeof action.note === "string" ? action.note : undefined;
+        const resolvedHere = isPending(wsStorage, proposalId);
+        controller.rejectProposal(wsStorage, proposalId, note);
         notifyWorkspace(context.workspace.id);
-        const note = typeof action.note === "string" && action.note.trim() ? ` Reason: ${action.note.trim()}` : "";
-        await context.prompt(`Rejected SQL proposal \`${proposalId}\` on **${proposal.connectionName}**.${note}`);
-        return { proposal };
+        return showOutcomeAndTellAgent(context, wsStorage, proposalId, resolvedHere);
       }
+      case "sync-proposal":
+        return showOutcomeAndTellAgent(context, wsStorage, proposalIdOf(item), false);
       case "ask-agent": {
         const text = typeof action.text === "string" ? action.text.trim() : "";
         if (!text) throw new Error("Message is empty.");
@@ -462,7 +494,8 @@ const host: CanvasHost<SequelCanvasItemData> = {
           });
         }
         case "reject-proposal": {
-          const proposal = controller.rejectProposal(context.storage, String(action.proposalId ?? ""));
+          const note = typeof action.note === "string" ? action.note : undefined;
+          const proposal = controller.rejectProposal(context.storage, String(action.proposalId ?? ""), note);
           context.changed();
           return { proposal };
         }

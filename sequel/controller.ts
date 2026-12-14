@@ -75,6 +75,7 @@ export class SequelController {
   private readonly lastErrors = new Map<string, string | null>();
   private readonly connErrors = new Map<string, string | null>();
   private readonly loadingWorkspaces = new Set<string>();
+  private readonly applyingProposals = new Set<string>();
 
   async close(): Promise<void> {
     await this.registry.closeAll();
@@ -414,7 +415,7 @@ export class SequelController {
     workspaceId: string,
     workspaceFolder: string,
     storage: CanvasPluginStorage,
-    options: { connectionId?: string; sql: string; reason: string; maxDiffRows?: number },
+    options: { connectionId?: string; sql: string; reason: string; maxDiffRows?: number; proposedIn?: string },
   ): Promise<{ connection: ConnectionPublic; proposal: MutationProposal }> {
     const conn = this.resolveConnection(workspaceId, workspaceFolder, storage, options.connectionId);
     if (conn.readOnly) {
@@ -451,6 +452,7 @@ export class SequelController {
         truncated: dry.truncated,
         status: "pending",
         createdAt: Date.now(),
+        proposedIn: options.proposedIn,
       };
 
       const meta = this.readMeta(storage);
@@ -472,18 +474,13 @@ export class SequelController {
     storage: CanvasPluginStorage,
     proposalId: string,
   ): Promise<{ proposal: MutationProposal; message: string }> {
-    const meta = this.readMeta(storage);
-    const existing = meta.proposals.find((p) => p.id === proposalId);
-    if (!existing) throw new Error(`Proposal "${proposalId}" not found.`);
-    if (existing.status !== "pending") {
-      throw new Error(`Proposal "${proposalId}" is already ${existing.status}.`);
-    }
-
+    const existing = this.pendingProposal(storage, proposalId);
     const conn = this.resolveConnection(workspaceId, workspaceFolder, storage, existing.connectionId);
     if (conn.readOnly) {
       throw new Error(`Connection "${conn.name}" is locked as read-only.`);
     }
 
+    this.applyingProposals.add(proposalId);
     this.loadingWorkspaces.add(workspaceId);
     this.lastErrors.set(workspaceId, null);
     try {
@@ -493,9 +490,9 @@ export class SequelController {
         status: "applied",
         resolvedAt: Date.now(),
         applyError: undefined,
+        applyMessage: applied.message,
       };
-      meta.proposals = meta.proposals.map((p) => (p.id === proposalId ? updated : p));
-      this.writeMeta(storage, meta);
+      this.replaceProposal(storage, updated);
       this.schemaCache.delete(`${workspaceId}:${conn.id}`);
       return { proposal: updated, message: applied.message };
     } catch (err) {
@@ -506,28 +503,61 @@ export class SequelController {
         resolvedAt: Date.now(),
         applyError: msg,
       };
-      meta.proposals = meta.proposals.map((p) => (p.id === proposalId ? failed : p));
-      this.writeMeta(storage, meta);
+      this.replaceProposal(storage, failed);
       this.lastErrors.set(workspaceId, msg);
       throw new Error(msg);
     } finally {
+      this.applyingProposals.delete(proposalId);
       this.loadingWorkspaces.delete(workspaceId);
     }
   }
 
-  rejectProposal(storage: CanvasPluginStorage, proposalId: string): MutationProposal {
-    const meta = this.readMeta(storage);
-    const existing = meta.proposals.find((p) => p.id === proposalId);
+  rejectProposal(storage: CanvasPluginStorage, proposalId: string, note?: string): MutationProposal {
+    const existing = this.getProposal(storage, proposalId);
     if (!existing) throw new Error(`Proposal "${proposalId}" not found.`);
+    if (this.applyingProposals.has(proposalId)) throw new Error(`Proposal "${proposalId}" is being applied.`);
     if (existing.status !== "pending") return existing;
     const updated: MutationProposal = {
       ...existing,
       status: "rejected",
       resolvedAt: Date.now(),
+      rejectNote: note?.trim() || undefined,
     };
-    meta.proposals = meta.proposals.map((p) => (p.id === proposalId ? updated : p));
-    this.writeMeta(storage, meta);
+    this.replaceProposal(storage, updated);
     return updated;
+  }
+
+  /**
+   * The resolved proposal, marked as told, when the agent of `conversationId` proposed it and hasn't heard the outcome
+   * yet; null otherwise. Reading and marking happen without an await between them, so only one caller wins. A proposal
+   * from before Sequel recorded who proposed it counts as this conversation's only when its card resolved it just now.
+   */
+  claimOutcomeNotice(
+    storage: CanvasPluginStorage,
+    proposalId: string,
+    { conversationId, resolvedHere }: { conversationId: string; resolvedHere: boolean },
+  ): MutationProposal | null {
+    const proposal = this.getProposal(storage, proposalId);
+    if (!proposal || proposal.status === "pending" || proposal.agentToldOutcome) return null;
+    const proposedHere = proposal.proposedIn === conversationId || (resolvedHere && proposal.proposedIn === undefined);
+    if (!proposedHere) return null;
+    const told: MutationProposal = { ...proposal, agentToldOutcome: true };
+    this.replaceProposal(storage, told);
+    return told;
+  }
+
+  private pendingProposal(storage: CanvasPluginStorage, proposalId: string): MutationProposal {
+    const existing = this.getProposal(storage, proposalId);
+    if (!existing) throw new Error(`Proposal "${proposalId}" not found.`);
+    if (existing.status !== "pending") throw new Error(`Proposal "${proposalId}" is already ${existing.status}.`);
+    if (this.applyingProposals.has(proposalId)) throw new Error(`Proposal "${proposalId}" is already being applied.`);
+    return existing;
+  }
+
+  private replaceProposal(storage: CanvasPluginStorage, updated: MutationProposal) {
+    const meta = this.readMeta(storage);
+    meta.proposals = meta.proposals.map((p) => (p.id === updated.id ? updated : p));
+    this.writeMeta(storage, meta);
   }
 
   getProposal(storage: CanvasPluginStorage, proposalId: string): MutationProposal | null {
@@ -613,4 +643,18 @@ export function summarizeProposalForAgent(proposal: MutationProposal): string {
   for (const c of proposal.caveats) lines.push(`- Note: ${c}`);
   lines.push("Waiting for the user to click Apply or Reject on the canvas card. Nothing has been committed yet.");
   return lines.join("\n");
+}
+
+export function summarizeProposalOutcomeForAgent(proposal: MutationProposal): string {
+  const which = `SQL proposal \`${proposal.id}\` on **${proposal.connectionName}**`;
+  switch (proposal.status) {
+    case "applied":
+      return `Applied ${which}${proposal.applyMessage ? `: ${proposal.applyMessage}` : "."}`;
+    case "rejected":
+      return `Rejected ${which}.${proposal.rejectNote ? ` Reason: ${proposal.rejectNote}` : ""}`;
+    case "failed":
+      return `Applying ${which} failed: ${proposal.applyError ?? "unknown error"}`;
+    case "pending":
+      return `${which} is still waiting for the user.`;
+  }
 }

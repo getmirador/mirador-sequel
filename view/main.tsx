@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useMemo, useState, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { createRoot } from "react-dom/client";
 import type { PluginItem } from "../mirador/api.ts";
 import {
   DIALECT_META,
   qualifiedTableName,
   type DbDialect,
+  type MutationProposal,
   type SequelCanvasItemData,
   type SequelTabState,
   type TableInfo,
@@ -574,12 +575,14 @@ function WorkspaceTabApp() {
                     proposal={prop}
                     busy={isBusy}
                     onApply={async (id) => {
-                      await runAction({ type: "apply-proposal", proposalId: id }, () =>
-                        setInfoNotice(`Applied proposal ${id}.`),
+                      await runAction<{ proposal: MutationProposal }>({ type: "apply-proposal", proposalId: id }, ({ proposal }) =>
+                        setInfoNotice(resolvedNotice(proposal)),
                       );
                     }}
-                    onReject={async (id) => {
-                      await runAction({ type: "reject-proposal", proposalId: id });
+                    onReject={async (id, note) => {
+                      await runAction<{ proposal: MutationProposal }>({ type: "reject-proposal", proposalId: id, note }, ({ proposal }) =>
+                        setInfoNotice(resolvedNotice(proposal)),
+                      );
                     }}
                   />
                 ))
@@ -592,14 +595,23 @@ function WorkspaceTabApp() {
   );
 }
 
+function resolvedNotice(proposal: MutationProposal): string {
+  const agentHears = proposal.proposedIn ? " The agent that proposed it hears of it once its card shows again." : "";
+  return `Proposal ${proposal.id} is ${proposal.status}.${agentHears}`;
+}
+
 function CanvasItemApp() {
   const [item, setItem] = useState<PluginItem<SequelCanvasItemData> | null>(null);
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const proposalSynced = useRef(false);
 
   useEffect(() => {
     return bridge().onItem((next) => {
       setItem(next);
+      if (next.data.kind !== "proposal" || proposalSynced.current) return;
+      proposalSynced.current = true;
+      sendAction({ type: "sync-proposal" }).catch((err) => setBannerError(errorText(err)));
     });
   }, []);
 

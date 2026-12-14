@@ -3,9 +3,16 @@ import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { CanvasActionContext, CanvasPluginStorage, CanvasToolContext, PluginItem } from "../mirador/api.ts";
+import type {
+  CanvasActionContext,
+  CanvasPluginStorage,
+  CanvasToolContext,
+  PluginItem,
+  PluginWorkspace,
+  WorkspaceTabContext,
+} from "../mirador/api.ts";
 import host from "../host.ts";
-import type { SequelCanvasItemData } from "../sequel/model.ts";
+import type { MutationProposal, SequelCanvasItemData, SequelTabState } from "../sequel/model.ts";
 
 function memoryStorage(): CanvasPluginStorage {
   const map = new Map<string, unknown>();
@@ -16,6 +23,65 @@ function memoryStorage(): CanvasPluginStorage {
       else map.set(k, v);
     },
   };
+}
+
+function fakeConversation(storage: CanvasPluginStorage, workspace: PluginWorkspace, conversationId: string) {
+  const published: PluginItem<SequelCanvasItemData>[] = [];
+  const prompts: string[] = [];
+  const ctx: CanvasToolContext<SequelCanvasItemData> & CanvasActionContext<SequelCanvasItemData> = {
+    conversationId,
+    workspace,
+    storage,
+    caller: "agent",
+    items: () => published,
+    change: (id, change) => {
+      const idx = published.findIndex((i) => i.id === id);
+      const updated = { ...published[idx]!, ...(change.data ? { data: change.data } : {}), ...(change.title ? { title: change.title } : {}) };
+      published[idx] = updated;
+      return updated;
+    },
+    publish: ({ type, title, data }) => {
+      const item: PluginItem<SequelCanvasItemData> = {
+        id: `item-${published.length + 1}`,
+        type,
+        title,
+        data,
+        createdAt: Date.now(),
+        dismissed: false,
+        agentEditedAt: null,
+      };
+      published.push(item);
+      return item;
+    },
+    prompt: async (text) => {
+      prompts.push(text);
+    },
+    openInEditor: () => {},
+  };
+  return { ctx, published, prompts };
+}
+
+function openWorkspaceTab(workspace: PluginWorkspace): WorkspaceTabContext {
+  const tab: WorkspaceTabContext = { workspace, storage: memoryStorage(), sharedStorage: memoryStorage(), changed: () => {} };
+  host.background!({
+    workspaces: () => [workspace],
+    inWorkspace: (workspaceId) => {
+      if (workspaceId !== workspace.id) throw new Error(`Workspace ${workspaceId} is not open.`);
+      return tab;
+    },
+    storage: memoryStorage(),
+  });
+  return tab;
+}
+
+function forgetWhoProposed(storage: CanvasPluginStorage) {
+  const state = storage.get("sequel:workspace-state:v1") as { proposals: MutationProposal[] };
+  storage.set("sequel:workspace-state:v1", { ...state, proposals: state.proposals.map(({ proposedIn: _, ...proposal }) => proposal) });
+}
+
+function proposalOf(data: SequelCanvasItemData): MutationProposal {
+  if (data.kind !== "proposal") throw new Error(`Expected a proposal, got ${data.kind}.`);
+  return data.proposal;
 }
 
 describe("Sequel SQLite end-to-end tools and transactional dry-run diffs", () => {
@@ -56,42 +122,7 @@ describe("Sequel SQLite end-to-end tools and transactional dry-run diffs", () =>
   });
 
   test("discovers DB, introspects schema with FKs, enforces read-only db_query, explains plan, and dry-runs + applies db_propose", async () => {
-    const storage = memoryStorage();
-    const published: PluginItem<SequelCanvasItemData>[] = [];
-    const prompts: string[] = [];
-
-    const makeCtx = (): CanvasToolContext<SequelCanvasItemData> & CanvasActionContext<SequelCanvasItemData> => ({
-      conversationId: "conv-sql",
-      workspace: { id: "ws-shop", name: "Shop", folder: dir },
-      storage,
-      caller: "agent",
-      items: () => published,
-      change: (id, change) => {
-        const idx = published.findIndex((i) => i.id === id);
-        const updated = { ...published[idx]!, ...(change.data ? { data: change.data } : {}), ...(change.title ? { title: change.title } : {}) };
-        published[idx] = updated;
-        return updated;
-      },
-      publish: ({ type, title, data }) => {
-        const item: PluginItem<SequelCanvasItemData> = {
-          id: `item-${published.length + 1}`,
-          type,
-          title,
-          data,
-          createdAt: Date.now(),
-          dismissed: false,
-          agentEditedAt: null,
-        };
-        published.push(item);
-        return item;
-      },
-      prompt: async (text) => {
-        prompts.push(text);
-      },
-      openInEditor: () => {},
-    });
-
-    const ctx = makeCtx();
+    const { ctx, published, prompts } = fakeConversation(memoryStorage(), { id: "ws-shop", name: "Shop", folder: dir }, "conv-sql");
 
     // 1. db_connections discovers shop.sqlite
     const connsOut = await host.tools.db_connections!.run({ refresh: true }, ctx);
@@ -165,5 +196,99 @@ describe("Sequel SQLite end-to-end tools and transactional dry-run diffs", () =>
     await host.action!(secondProp, { type: "reject-proposal", note: "Keep order" }, ctx);
     expect(published[4]?.data.kind === "proposal" && published[4].data.proposal.status).toBe("rejected");
     expect(prompts.some((p) => p.includes("Rejected SQL proposal"))).toBe(true);
+  });
+
+  test("a proposal applied in the Sequel tab shows as applied on its card and its agent hears once", async () => {
+    const workspace = { id: "ws-tab", name: "Shop", folder: dir };
+    const tab = openWorkspaceTab(workspace);
+    const { ctx, published, prompts } = fakeConversation(memoryStorage(), workspace, "conv-agent");
+
+    await host.tools.db_propose!.run({ sql: "UPDATE orders SET status = 'shipped' WHERE id = 10", reason: "Ship order 10" }, ctx);
+    const pendingCard = published[0]!;
+    const listed = host.items.proposal!.listed!;
+    expect(listed(pendingCard)).toBe(pendingCard.data);
+
+    await host.workspaceTab!.action!({ type: "apply-proposal", proposalId: proposalOf(pendingCard.data).id }, tab);
+    expect(prompts).toEqual([]);
+
+    const listedAfterApply = listed(pendingCard);
+    expect(proposalOf(listedAfterApply).status).toBe("applied");
+    expect(listed({ ...pendingCard, data: listedAfterApply })).toBe(listedAfterApply);
+
+    await host.action!(pendingCard, { type: "sync-proposal" }, ctx);
+    expect(proposalOf(published[0]!.data).status).toBe("applied");
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]).toContain("Applied SQL proposal");
+
+    await host.action!(published[0]!, { type: "sync-proposal" }, ctx);
+    await host.action!(pendingCard, { type: "reject-proposal", note: "Too late" }, ctx);
+    expect(prompts).toHaveLength(1);
+    expect(proposalOf(published[0]!.data).status).toBe("applied");
+  });
+
+  test("a stale card's Reject tells the agent the real outcome instead of a rejection", async () => {
+    const workspace = { id: "ws-stale", name: "Shop", folder: dir };
+    const tab = openWorkspaceTab(workspace);
+    const { ctx, published, prompts } = fakeConversation(memoryStorage(), workspace, "conv-agent");
+
+    await host.tools.db_propose!.run({ sql: "UPDATE orders SET status = 'refunded' WHERE id = 11", reason: "Refund order 11" }, ctx);
+    await host.workspaceTab!.action!({ type: "apply-proposal", proposalId: proposalOf(published[0]!.data).id }, tab);
+    await host.action!(published[0]!, { type: "reject-proposal", note: "Changed my mind" }, ctx);
+
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]).toContain("Applied SQL proposal");
+    expect(proposalOf(published[0]!.data).status).toBe("applied");
+  });
+
+  test("an apply in flight keeps changes made meanwhile and refuses to be rejected", async () => {
+    const workspace = { id: "ws-race", name: "Shop", folder: dir };
+    const tab = openWorkspaceTab(workspace);
+    const propose = async (sql: string) =>
+      ((await host.workspaceTab!.action!({ type: "propose-mutation", sql }, tab)) as { proposal: MutationProposal }).proposal;
+    const first = await propose("UPDATE users SET plan = 'team' WHERE id = 2");
+    const second = await propose("UPDATE orders SET total_cents = 0 WHERE id = 11");
+
+    const applying = host.workspaceTab!.action!({ type: "apply-proposal", proposalId: first.id }, tab) as Promise<unknown>;
+    const rejectingFirst = host.workspaceTab!.action!({ type: "reject-proposal", proposalId: first.id }, tab) as Promise<unknown>;
+    await host.workspaceTab!.action!({ type: "reject-proposal", proposalId: second.id }, tab);
+    await applying;
+
+    await expect(rejectingFirst).rejects.toThrow(/being applied/);
+    const { proposals } = (await host.workspaceTab!.state(tab)) as SequelTabState;
+    expect(proposals.find(({ id }) => id === first.id)?.status).toBe("applied");
+    expect(proposals.find(({ id }) => id === second.id)?.status).toBe("rejected");
+  });
+
+  test("a card whose apply fails shows the failure and tells its agent", async () => {
+    const workspace = { id: "ws-fail", name: "Shop", folder: dir };
+    openWorkspaceTab(workspace);
+    const { ctx, published, prompts } = fakeConversation(memoryStorage(), workspace, "conv-agent");
+    await host.tools.db_propose!.run({ sql: "INSERT INTO users (id, email) VALUES (60, 'eve@example.com')", reason: "Add Eve" }, ctx);
+    const db = new Database(dbPath);
+    db.run("INSERT INTO users (id, email) VALUES (60, 'early@example.com')");
+    db.close();
+
+    await host.action!(published[0]!, { type: "apply-proposal" }, ctx);
+
+    expect(proposalOf(published[0]!.data).status).toBe("failed");
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]).toContain("failed: UNIQUE constraint failed");
+  });
+
+  test("a card from before Sequel recorded who proposed it tells its agent when clicked, and only then", async () => {
+    const workspace = { id: "ws-legacy", name: "Shop", folder: dir };
+    const tab = openWorkspaceTab(workspace);
+    const { ctx, published, prompts } = fakeConversation(memoryStorage(), workspace, "conv-agent");
+    await host.tools.db_propose!.run({ sql: "UPDATE users SET plan = 'pro' WHERE id = 2", reason: "Upgrade Bob" }, ctx);
+    await host.tools.db_propose!.run({ sql: "UPDATE users SET plan = 'free' WHERE id = 2", reason: "Downgrade Bob" }, ctx);
+    forgetWhoProposed(tab.storage);
+
+    await host.action!(published[0]!, { type: "apply-proposal" }, ctx);
+    expect(prompts).toHaveLength(1);
+
+    await host.workspaceTab!.action!({ type: "reject-proposal", proposalId: proposalOf(published[1]!.data).id }, tab);
+    await host.action!(published[1]!, { type: "sync-proposal" }, ctx);
+    expect(prompts).toHaveLength(1);
+    expect(proposalOf(published[1]!.data).status).toBe("rejected");
   });
 });

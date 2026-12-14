@@ -251,6 +251,11 @@ export interface MutationProposal {
   createdAt: number;
   resolvedAt?: number;
   applyError?: string;
+  applyMessage?: string;
+  rejectNote?: string;
+  /** The conversation whose agent proposed it, which hears the outcome once, from its card. */
+  proposedIn?: string;
+  agentToldOutcome?: boolean;
 }
 
 export interface QueryHistoryEntry {
@@ -307,6 +312,7 @@ export type SequelCanvasItemData =
   | {
       kind: "proposal";
       proposal: MutationProposal;
+      workspaceId?: string;
     };
 
 /** Infers dialect from a connection URL scheme or file extension. */
