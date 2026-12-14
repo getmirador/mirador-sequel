@@ -15,6 +15,8 @@ import { DataGrid } from "./DataGrid.tsx";
 import { ErGraph } from "./ErGraph.tsx";
 import { ExplainTree } from "./ExplainTree.tsx";
 import { ProposalCard } from "./ProposalCard.tsx";
+import { SqlCaption } from "./SqlCaption.tsx";
+import { useConnectionDraft } from "./useConnectionDraft.ts";
 import viewStyles from "./view.css" with { type: "text" };
 
 type WorkbenchTab = "query" | "er" | "explain" | "proposals";
@@ -24,7 +26,6 @@ const ALL_DIALECTS: DbDialect[] = ["postgres", "mysql", "mariadb", "sqlite", "cl
 function WorkspaceTabApp() {
   const [state, setState] = useState<SequelTabState | null>(null);
   const [activeTab, setActiveTab] = useState<WorkbenchTab>("query");
-  const [sqlText, setSqlText] = useState("SELECT 1 AS ok;");
   const [busy, setBusy] = useState(false);
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [infoNotice, setInfoNotice] = useState<string | null>(null);
@@ -48,21 +49,19 @@ function WorkspaceTabApp() {
   const [newReadOnly, setNewReadOnly] = useState(false);
 
   useEffect(() => {
-    return bridge().onState((next) => {
-      setState(next);
-      if (next.lastError) setBannerError(next.lastError);
-    });
+    return bridge().onState(setState);
   }, []);
 
   const activeConn = useMemo(
     () => state?.connections.find((c) => c.id === state.activeConnectionId) ?? state?.connections[0] ?? null,
     [state],
   );
+  const [sqlText, editSql] = useConnectionDraft(activeConn?.id ?? null, state?.drafts);
 
   // Auto-load schema when switching to a connection with no cached schema
   useEffect(() => {
     if (!activeConn || state?.schema || busy) return;
-    void sendAction({ type: "load-schema", connectionId: activeConn.id }).catch(() => {});
+    sendAction({ type: "load-schema", connectionId: activeConn.id }).catch((err) => setBannerError(errorText(err)));
   }, [activeConn?.id]);
 
   const runAction = useCallback(async <T,>(action: Record<string, unknown>, onSuccess?: (res: T) => void) => {
@@ -152,7 +151,7 @@ function WorkspaceTabApp() {
     const ref = qualifiedTableName(activeConn.dialect, table);
     const previewSql =
       activeConn.dialect === "mssql" ? `SELECT TOP 100 * FROM ${ref};` : `SELECT * FROM ${ref} LIMIT 100;`;
-    setSqlText(previewSql);
+    editSql(previewSql);
     void handleRunQuery(previewSql);
   };
 
@@ -186,6 +185,7 @@ function WorkspaceTabApp() {
 
   const isBusy = busy || state.loading;
   const pendingProposals = state.proposals.filter((p) => p.status === "pending").length;
+  const connectionHistory = state.history.filter((entry) => entry.connectionId === activeConn?.id);
   const filteredTables = (state.schema?.tables ?? []).filter((t) => {
     const q = schemaFilter.trim().toLowerCase();
     if (!q) return true;
@@ -209,7 +209,7 @@ function WorkspaceTabApp() {
               onChange={(e) => {
                 const nextId = e.target.value;
                 void runAction({ type: "select-connection", connectionId: nextId }).then(() =>
-                  sendAction({ type: "load-schema", connectionId: nextId }).catch(() => {}),
+                  sendAction({ type: "load-schema", connectionId: nextId }).catch((err) => setBannerError(errorText(err))),
                 );
               }}
               aria-label="Active database connection"
@@ -491,7 +491,7 @@ function WorkspaceTabApp() {
                   className="sql-editor mono"
                   rows={5}
                   value={sqlText}
-                  onChange={(e) => setSqlText(e.target.value)}
+                  onChange={(e) => editSql(e.target.value)}
                   onKeyDown={handleSqlKeyDown}
                   placeholder="Write SQL here… (⌘Enter to run read-only query, ⌘⇧Enter to EXPLAIN)"
                   spellCheck={false}
@@ -518,18 +518,19 @@ function WorkspaceTabApp() {
                     Dry-run write
                   </button>
 
-                  {state.history.length > 0 && (
+                  {connectionHistory.length > 0 && (
                     <select
                       className="history-select mono"
                       value=""
                       onChange={(e) => {
-                        if (e.target.value) setSqlText(e.target.value);
+                        if (e.target.value) editSql(e.target.value);
                       }}
                       aria-label="Recent SQL queries"
                     >
-                      <option value="">History ({state.history.length})…</option>
-                      {state.history.map((h) => (
+                      <option value="">History ({connectionHistory.length})…</option>
+                      {connectionHistory.map((h) => (
                         <option key={h.id} value={h.sql}>
+                          {h.fromChat ? "chat · " : ""}
                           {h.error ? "✗ " : `${h.rowCount}r · `}
                           {h.sql.replace(/\s+/g, " ").slice(0, 70)}
                         </option>
@@ -540,7 +541,10 @@ function WorkspaceTabApp() {
               </div>
 
               {state.lastQuery ? (
-                <DataGrid result={state.lastQuery.result} sql={state.lastQuery.sql} onAskAgent={(text) => void handleAskAgent(text)} />
+                <>
+                  <SqlCaption dialect={activeConn.dialect} connectionName={activeConn.name} sql={state.lastQuery.sql} />
+                  <DataGrid result={state.lastQuery.result} sql={state.lastQuery.sql} onAskAgent={(text) => void handleAskAgent(text)} />
+                </>
               ) : (
                 <div className="empty-card">Click any table in the left Schema Explorer or press ⌘Enter to run a read-only query.</div>
               )}
@@ -558,7 +562,10 @@ function WorkspaceTabApp() {
             )
           ) : activeTab === "explain" ? (
             state.lastExplain ? (
-              <ExplainTree plan={state.lastExplain.plan} sql={state.lastExplain.sql} onAskAgent={(text) => void handleAskAgent(text)} />
+              <>
+                <SqlCaption dialect={activeConn.dialect} connectionName={activeConn.name} sql={state.lastExplain.sql} />
+                <ExplainTree plan={state.lastExplain.plan} sql={state.lastExplain.sql} onAskAgent={(text) => void handleAskAgent(text)} />
+              </>
             ) : (
               <div className="empty-card">Run Explain on a query in the Query tab to visualize the execution plan tree.</div>
             )
@@ -639,12 +646,7 @@ function CanvasItemApp() {
 
       {data.kind === "query" && (
         <div className="canvas-item-body">
-          <div className="item-sql-bar">
-            <span className="pill pill-accent">
-              {DIALECT_META[data.dialect].badge} · {data.connectionName}
-            </span>
-            <code className="item-sql-preview">{data.sql.replace(/\s+/g, " ")}</code>
-          </div>
+          <SqlCaption dialect={data.dialect} connectionName={data.connectionName} sql={data.sql} />
           <DataGrid result={data.result} sql={data.sql} onAskAgent={(t) => void askAgent(t)} />
         </div>
       )}
@@ -662,12 +664,7 @@ function CanvasItemApp() {
 
       {data.kind === "explain" && (
         <div className="canvas-item-body">
-          <div className="item-sql-bar">
-            <span className="pill pill-accent">
-              {DIALECT_META[data.dialect].badge} · {data.connectionName}
-            </span>
-            <code className="item-sql-preview">{data.sql.replace(/\s+/g, " ")}</code>
-          </div>
+          <SqlCaption dialect={data.dialect} connectionName={data.connectionName} sql={data.sql} />
           <ExplainTree plan={data.plan} sql={data.sql} onAskAgent={(t) => void askAgent(t)} />
         </div>
       )}

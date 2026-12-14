@@ -411,12 +411,12 @@ const host: CanvasHost<SequelCanvasItemData> = {
         }
         case "select-connection": {
           const connectionId = String(action.connectionId ?? "");
-          controller.setActiveConnection(wsId, context.storage, connectionId);
+          controller.setActiveConnection(context.storage, connectionId);
           context.changed();
           return { ok: true };
         }
         case "add-connection": {
-          const created = controller.addManualConnection(wsId, context.storage, {
+          const created = controller.addManualConnection(context.storage, {
             name: typeof action.name === "string" ? action.name : undefined,
             dialect: asDialect(action.dialect),
             url: typeof action.url === "string" ? action.url : undefined,
@@ -458,6 +458,7 @@ const host: CanvasHost<SequelCanvasItemData> = {
             return controller.introspectSchema(wsId, wsFolder, context.storage, {
               connectionId: typeof action.connectionId === "string" ? action.connectionId : undefined,
               forceRefresh: action.forceRefresh === true,
+              inTab: true,
             });
           });
         }
@@ -467,6 +468,7 @@ const host: CanvasHost<SequelCanvasItemData> = {
               connectionId: typeof action.connectionId === "string" ? action.connectionId : undefined,
               sql: String(action.sql ?? ""),
               maxRows: typeof action.maxRows === "number" ? action.maxRows : undefined,
+              inTab: true,
             });
           });
         }
@@ -476,6 +478,7 @@ const host: CanvasHost<SequelCanvasItemData> = {
               connectionId: typeof action.connectionId === "string" ? action.connectionId : undefined,
               sql: String(action.sql ?? ""),
               analyze: action.analyze === true,
+              inTab: true,
             });
           });
         }
@@ -485,12 +488,13 @@ const host: CanvasHost<SequelCanvasItemData> = {
               connectionId: typeof action.connectionId === "string" ? action.connectionId : undefined,
               sql: String(action.sql ?? ""),
               reason: typeof action.reason === "string" ? action.reason : "User dry-run preview",
+              inTab: true,
             });
           });
         }
         case "apply-proposal": {
           return withRefresh(async () => {
-            return controller.applyProposal(wsId, wsFolder, context.storage, String(action.proposalId ?? ""));
+            return controller.applyProposal(wsId, wsFolder, context.storage, String(action.proposalId ?? ""), { inTab: true });
           });
         }
         case "reject-proposal": {
@@ -498,6 +502,10 @@ const host: CanvasHost<SequelCanvasItemData> = {
           const proposal = controller.rejectProposal(context.storage, String(action.proposalId ?? ""), note);
           context.changed();
           return { proposal };
+        }
+        case "save-draft": {
+          controller.saveDraft(context.storage, String(action.connectionId ?? ""), String(action.sql ?? ""));
+          return { ok: true };
         }
         case "format-schema-prompt": {
           const { connection, schema } = await controller.introspectSchema(wsId, wsFolder, context.storage, {

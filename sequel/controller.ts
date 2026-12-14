@@ -22,6 +22,7 @@ import { analyzeSql } from "./sql-guard.ts";
 
 const STATE_KEY = "sequel:workspace-state:v1";
 const SECRETS_KEY = "sequel:workspace-secrets:v1";
+const DRAFTS_KEY = "sequel:drafts:v1";
 const MAX_HISTORY = 30;
 const MAX_PROPOSALS = 25;
 
@@ -72,9 +73,8 @@ export class SequelController {
   private readonly schemaCache = new Map<string, SchemaInfo>();
   private readonly lastQueries = new Map<string, { sql: string; connectionId: string; result: QueryResult }>();
   private readonly lastExplains = new Map<string, { sql: string; connectionId: string; plan: ExplainPlan }>();
-  private readonly lastErrors = new Map<string, string | null>();
   private readonly connErrors = new Map<string, string | null>();
-  private readonly loadingWorkspaces = new Set<string>();
+  private readonly runningInTab = new Set<string>();
   private readonly applyingProposals = new Set<string>();
 
   async close(): Promise<void> {
@@ -189,20 +189,41 @@ export class SequelController {
       connections,
       activeConnectionId: activeId,
       schema,
-      loading: this.loadingWorkspaces.has(workspaceId),
-      lastError: this.lastErrors.get(workspaceId) ?? null,
-      lastQuery: this.lastQueries.get(workspaceId) ?? null,
-      lastExplain: this.lastExplains.get(workspaceId) ?? null,
+      loading: activeId ? this.runningInTab.has(`${workspaceId}:${activeId}`) : false,
+      lastQuery: activeId ? (this.lastQueries.get(`${workspaceId}:${activeId}`) ?? null) : null,
+      lastExplain: activeId ? (this.lastExplains.get(`${workspaceId}:${activeId}`) ?? null) : null,
       proposals: meta.proposals,
       history: meta.history,
+      drafts: this.readDrafts(storage),
     };
   }
 
-  setActiveConnection(workspaceId: string, storage: CanvasPluginStorage, connectionId: string) {
+  private readDrafts(storage: CanvasPluginStorage): Record<string, string> {
+    const raw = storage.get(DRAFTS_KEY);
+    return raw && typeof raw === "object" ? { ...(raw as Record<string, string>) } : {};
+  }
+
+  saveDraft(storage: CanvasPluginStorage, connectionId: string, sql: string) {
+    storage.set(DRAFTS_KEY, { ...this.readDrafts(storage), [connectionId]: sql });
+  }
+
+  /** The key of what the tab shows for a connection, when the tab started the run; runs from the chat leave the tab alone. */
+  private tabRunKey(workspaceId: string, conn: ConnectionSecret, inTab: boolean | undefined): string | null {
+    return inTab ? `${workspaceId}:${conn.id}` : null;
+  }
+
+  private startTabRun(tabKey: string | null) {
+    if (tabKey) this.runningInTab.add(tabKey);
+  }
+
+  private endTabRun(tabKey: string | null) {
+    if (tabKey) this.runningInTab.delete(tabKey);
+  }
+
+  setActiveConnection(storage: CanvasPluginStorage, connectionId: string) {
     const meta = this.readMeta(storage);
     meta.activeConnectionId = connectionId;
     this.writeMeta(storage, meta);
-    this.lastErrors.set(workspaceId, null);
   }
 
   setConnectionReadOnly(workspaceId: string, workspaceFolder: string, storage: CanvasPluginStorage, connectionId: string, readOnly: boolean) {
@@ -215,7 +236,7 @@ export class SequelController {
     this.writeMeta(storage, meta);
   }
 
-  addManualConnection(workspaceId: string, storage: CanvasPluginStorage, input: AddConnectionInput): ConnectionPublic {
+  addManualConnection(storage: CanvasPluginStorage, input: AddConnectionInput): ConnectionPublic {
     const rawTarget = input.url?.trim() || input.filePath?.trim() || "";
     const dialect: DbDialect | null = input.dialect ?? (rawTarget ? inferDialectFromTarget(rawTarget) : null);
     if (!dialect) {
@@ -262,7 +283,6 @@ export class SequelController {
     const meta = this.readMeta(storage);
     meta.activeConnectionId = secret.id;
     this.writeMeta(storage, meta);
-    this.lastErrors.set(workspaceId, null);
 
     return toPublicConnection(secret);
   }
@@ -275,6 +295,8 @@ export class SequelController {
     const meta = this.readMeta(storage);
     if (meta.activeConnectionId === connectionId) meta.activeConnectionId = null;
     this.writeMeta(storage, meta);
+    const { [connectionId]: _, ...otherDrafts } = this.readDrafts(storage);
+    storage.set(DRAFTS_KEY, otherDrafts);
   }
 
   async testConnection(
@@ -299,7 +321,7 @@ export class SequelController {
     workspaceId: string,
     workspaceFolder: string,
     storage: CanvasPluginStorage,
-    options: { connectionId?: string; forceRefresh?: boolean } = {},
+    options: { connectionId?: string; forceRefresh?: boolean; inTab?: boolean } = {},
   ): Promise<{ connection: ConnectionPublic; schema: SchemaInfo }> {
     const conn = this.resolveConnection(workspaceId, workspaceFolder, storage, options.connectionId);
     const cacheKey = `${workspaceId}:${conn.id}`;
@@ -310,8 +332,8 @@ export class SequelController {
       }
     }
 
-    this.loadingWorkspaces.add(workspaceId);
-    this.lastErrors.set(workspaceId, null);
+    const tabKey = this.tabRunKey(workspaceId, conn, options.inTab);
+    this.startTabRun(tabKey);
     try {
       const schema = await this.registry.get(conn.dialect).introspectSchema(conn);
       this.schemaCache.set(cacheKey, schema);
@@ -320,10 +342,9 @@ export class SequelController {
     } catch (err) {
       const msg = scrubSecrets(err instanceof Error ? err.message : String(err), conn);
       this.connErrors.set(cacheKey, msg);
-      this.lastErrors.set(workspaceId, msg);
       throw new Error(msg);
     } finally {
-      this.loadingWorkspaces.delete(workspaceId);
+      this.endTabRun(tabKey);
     }
   }
 
@@ -331,24 +352,23 @@ export class SequelController {
     workspaceId: string,
     workspaceFolder: string,
     storage: CanvasPluginStorage,
-    options: { connectionId?: string; sql: string; maxRows?: number; timeoutMs?: number },
+    options: { connectionId?: string; sql: string; maxRows?: number; timeoutMs?: number; inTab?: boolean },
   ): Promise<{ connection: ConnectionPublic; result: QueryResult }> {
     const conn = this.resolveConnection(workspaceId, workspaceFolder, storage, options.connectionId);
     const sql = options.sql.trim();
     if (!sql) throw new Error("Enter a SQL query first.");
 
-    this.loadingWorkspaces.add(workspaceId);
-    this.lastErrors.set(workspaceId, null);
+    const tabKey = this.tabRunKey(workspaceId, conn, options.inTab);
+    this.startTabRun(tabKey);
     try {
       const result = await this.registry.get(conn.dialect).runReadOnlyQuery(conn, sql, {
         maxRows: options.maxRows,
         timeoutMs: options.timeoutMs,
       });
       this.connErrors.set(`${workspaceId}:${conn.id}`, null);
-      this.lastQueries.set(workspaceId, { sql, connectionId: conn.id, result });
+      if (tabKey) this.lastQueries.set(tabKey, { sql, connectionId: conn.id, result });
 
       const meta = this.readMeta(storage);
-      meta.activeConnectionId = conn.id;
       meta.history = [
         {
           id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -357,6 +377,7 @@ export class SequelController {
           ranAt: Date.now(),
           durationMs: result.durationMs,
           rowCount: result.rowCount,
+          ...(options.inTab ? {} : { fromChat: true }),
         },
         ...meta.history.filter((h) => h.sql !== sql || h.connectionId !== conn.id),
       ].slice(0, MAX_HISTORY);
@@ -365,7 +386,6 @@ export class SequelController {
       return { connection: toPublicConnection(conn, null), result };
     } catch (err) {
       const msg = scrubSecrets(err instanceof Error ? err.message : String(err), conn);
-      this.lastErrors.set(workspaceId, msg);
       const meta = this.readMeta(storage);
       meta.history = [
         {
@@ -376,13 +396,14 @@ export class SequelController {
           durationMs: 0,
           rowCount: 0,
           error: msg,
+          ...(options.inTab ? {} : { fromChat: true }),
         },
         ...meta.history,
       ].slice(0, MAX_HISTORY);
       this.writeMeta(storage, meta);
       throw new Error(msg);
     } finally {
-      this.loadingWorkspaces.delete(workspaceId);
+      this.endTabRun(tabKey);
     }
   }
 
@@ -390,24 +411,23 @@ export class SequelController {
     workspaceId: string,
     workspaceFolder: string,
     storage: CanvasPluginStorage,
-    options: { connectionId?: string; sql: string; analyze?: boolean },
+    options: { connectionId?: string; sql: string; analyze?: boolean; inTab?: boolean },
   ): Promise<{ connection: ConnectionPublic; plan: ExplainPlan }> {
     const conn = this.resolveConnection(workspaceId, workspaceFolder, storage, options.connectionId);
     const sql = options.sql.trim();
     if (!sql) throw new Error("Provide a SQL query to explain.");
 
-    this.loadingWorkspaces.add(workspaceId);
-    this.lastErrors.set(workspaceId, null);
+    const tabKey = this.tabRunKey(workspaceId, conn, options.inTab);
+    this.startTabRun(tabKey);
     try {
       const plan = await this.registry.get(conn.dialect).explainQuery(conn, sql, { analyze: options.analyze === true });
-      this.lastExplains.set(workspaceId, { sql, connectionId: conn.id, plan });
+      if (tabKey) this.lastExplains.set(tabKey, { sql, connectionId: conn.id, plan });
       return { connection: toPublicConnection(conn, null), plan };
     } catch (err) {
       const msg = scrubSecrets(err instanceof Error ? err.message : String(err), conn);
-      this.lastErrors.set(workspaceId, msg);
       throw new Error(msg);
     } finally {
-      this.loadingWorkspaces.delete(workspaceId);
+      this.endTabRun(tabKey);
     }
   }
 
@@ -415,7 +435,7 @@ export class SequelController {
     workspaceId: string,
     workspaceFolder: string,
     storage: CanvasPluginStorage,
-    options: { connectionId?: string; sql: string; reason: string; maxDiffRows?: number; proposedIn?: string },
+    options: { connectionId?: string; sql: string; reason: string; maxDiffRows?: number; proposedIn?: string; inTab?: boolean },
   ): Promise<{ connection: ConnectionPublic; proposal: MutationProposal }> {
     const conn = this.resolveConnection(workspaceId, workspaceFolder, storage, options.connectionId);
     if (conn.readOnly) {
@@ -428,8 +448,8 @@ export class SequelController {
       throw new Error("This SQL appears to be read-only. Use db_query instead of db_propose.");
     }
 
-    this.loadingWorkspaces.add(workspaceId);
-    this.lastErrors.set(workspaceId, null);
+    const tabKey = this.tabRunKey(workspaceId, conn, options.inTab);
+    this.startTabRun(tabKey);
     try {
       const dry = await this.registry.get(conn.dialect).dryRunMutation(conn, sql, { maxDiffRows: options.maxDiffRows });
       const proposal: MutationProposal = {
@@ -461,10 +481,9 @@ export class SequelController {
       return { connection: toPublicConnection(conn, null), proposal };
     } catch (err) {
       const msg = scrubSecrets(err instanceof Error ? err.message : String(err), conn);
-      this.lastErrors.set(workspaceId, msg);
       throw new Error(msg);
     } finally {
-      this.loadingWorkspaces.delete(workspaceId);
+      this.endTabRun(tabKey);
     }
   }
 
@@ -473,6 +492,7 @@ export class SequelController {
     workspaceFolder: string,
     storage: CanvasPluginStorage,
     proposalId: string,
+    { inTab }: { inTab?: boolean } = {},
   ): Promise<{ proposal: MutationProposal; message: string }> {
     const existing = this.pendingProposal(storage, proposalId);
     const conn = this.resolveConnection(workspaceId, workspaceFolder, storage, existing.connectionId);
@@ -480,9 +500,9 @@ export class SequelController {
       throw new Error(`Connection "${conn.name}" is locked as read-only.`);
     }
 
+    const tabKey = this.tabRunKey(workspaceId, conn, inTab);
     this.applyingProposals.add(proposalId);
-    this.loadingWorkspaces.add(workspaceId);
-    this.lastErrors.set(workspaceId, null);
+    this.startTabRun(tabKey);
     try {
       const applied = await this.registry.get(conn.dialect).applyMutation(conn, existing.sql);
       const updated: MutationProposal = {
@@ -504,11 +524,10 @@ export class SequelController {
         applyError: msg,
       };
       this.replaceProposal(storage, failed);
-      this.lastErrors.set(workspaceId, msg);
       throw new Error(msg);
     } finally {
       this.applyingProposals.delete(proposalId);
-      this.loadingWorkspaces.delete(workspaceId);
+      this.endTabRun(tabKey);
     }
   }
 

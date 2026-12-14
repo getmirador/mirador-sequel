@@ -266,6 +266,7 @@ export interface QueryHistoryEntry {
   durationMs: number;
   rowCount: number;
   error?: string;
+  fromChat?: boolean;
 }
 
 export interface SequelTabState {
@@ -274,11 +275,11 @@ export interface SequelTabState {
   activeConnectionId: string | null;
   schema: SchemaInfo | null;
   loading: boolean;
-  lastError: string | null;
   lastQuery: { sql: string; connectionId: string; result: QueryResult } | null;
   lastExplain: { sql: string; connectionId: string; plan: ExplainPlan } | null;
   proposals: MutationProposal[];
   history: QueryHistoryEntry[];
+  drafts: Record<string, string>;
 }
 
 export type SequelCanvasItemData =
