@@ -49,6 +49,8 @@ function WorkspaceTabApp() {
   );
   const [sqlText, editSql] = useConnectionDraft(activeConn?.id ?? null, state?.drafts);
 
+  useEffect(() => setCheckedTables([]), [activeConn?.id]);
+
   const loadSchemaShowingErrorsInSidebar = (connectionId: string, forceRefresh = false) =>
     sendAction({ type: "load-schema", connectionId, forceRefresh }).catch(() => {});
 
@@ -340,7 +342,7 @@ function WorkspaceTabApp() {
               filteredTables.map((table) => {
                 const key = table.schema && table.schema !== "main" ? `${table.schema}.${table.name}` : table.name;
                 const expanded = Boolean(expandedTables[key]);
-                const checked = checkedTables.includes(table.name);
+                const checked = checkedTables.includes(key);
                 const fkSet = new Set(table.foreignKeys.map((fk) => fk.column));
                 return (
                   <div key={key} className="schema-item">
@@ -349,9 +351,7 @@ function WorkspaceTabApp() {
                         type="checkbox"
                         checked={checked}
                         onChange={() =>
-                          setCheckedTables((prev) =>
-                            prev.includes(table.name) ? prev.filter((n) => n !== table.name) : [...prev, table.name],
-                          )
+                          setCheckedTables((prev) => (prev.includes(key) ? prev.filter((picked) => picked !== key) : [...prev, key]))
                         }
                         aria-label={`Select ${key}`}
                       />
@@ -496,6 +496,8 @@ function WorkspaceTabApp() {
               <ErGraph
                 connectionName={activeConn.name}
                 schema={state.schema}
+                selectedTables={checkedTables}
+                onSelectedTablesChange={setCheckedTables}
                 onBrowseTable={handleBrowseTable}
                 onAskAgent={(text) => void handleAskAgent(text)}
               />

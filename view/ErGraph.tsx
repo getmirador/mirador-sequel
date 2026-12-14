@@ -7,6 +7,9 @@ interface ErGraphProps {
   focusTables?: string[];
   onBrowseTable?(table: TableInfo): void;
   onAskAgent?(promptText: string): void;
+  /** Given with its onChange, the selection is the caller's, shared with whatever else shows it. */
+  selectedTables?: string[];
+  onSelectedTablesChange?(tables: string[]): void;
 }
 
 interface TableLayout {
@@ -33,9 +36,19 @@ function tableKeyOf(t: Pick<TableInfo, "schema" | "name">): string {
 }
 
 /** Interactive SVG Entity-Relationship diagram with FK connectors, zoom, table selection, and agent handoff. */
-export function ErGraph({ connectionName, schema, focusTables, onBrowseTable, onAskAgent }: ErGraphProps) {
+export function ErGraph({
+  connectionName,
+  schema,
+  focusTables,
+  onBrowseTable,
+  onAskAgent,
+  selectedTables,
+  onSelectedTablesChange,
+}: ErGraphProps) {
   const [search, setSearch] = useState("");
-  const [selected, setSelected] = useState<string[]>(() => focusTables ?? []);
+  const [ownSelection, setOwnSelection] = useState<string[]>(() => focusTables ?? []);
+  const selected = selectedTables ?? ownSelection;
+  const setSelected = onSelectedTablesChange ?? setOwnSelection;
   const [zoom, setZoom] = useState(1);
 
   const visibleTables = useMemo(() => {
@@ -137,11 +150,8 @@ export function ErGraph({ connectionName, schema, focusTables, onBrowseTable, on
   const selectedSet = useMemo(() => new Set(selected.map((s) => s.toLowerCase())), [selected]);
 
   const toggleSelect = (key: string) => {
-    setSelected((prev) =>
-      prev.some((p) => p.toLowerCase() === key.toLowerCase())
-        ? prev.filter((p) => p.toLowerCase() !== key.toLowerCase())
-        : [...prev, key],
-    );
+    const sameTable = (picked: string) => picked.toLowerCase() === key.toLowerCase();
+    setSelected(selected.some(sameTable) ? selected.filter((picked) => !sameTable(picked)) : [...selected, key]);
   };
 
   const handleSendSelected = () => {
