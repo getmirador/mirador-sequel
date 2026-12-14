@@ -14,6 +14,7 @@ import {
 } from "../sequel/model.ts";
 import { AddDatabaseForm } from "./AddDatabaseForm.tsx";
 import { bridge, errorText, sendAction } from "./bridge.ts";
+import { COMPOSER_HINT } from "./composer-hint.ts";
 import { DataGrid } from "./DataGrid.tsx";
 import { ErGraph } from "./ErGraph.tsx";
 import { ExplainTree } from "./ExplainTree.tsx";
@@ -138,12 +139,12 @@ function WorkspaceTabApp() {
       connectionId: activeConn.id,
       tableNames: checkedTables.length > 0 ? checkedTables : undefined,
     });
-    if (res?.text) await bridge().prompt(res.text);
+    if (res?.text) await putInComposer(res.text);
   };
 
-  const handleAskAgent = async (text: string) => {
+  const putInComposer = async (text: string) => {
     try {
-      await bridge().prompt(text);
+      await bridge().addToComposer(text);
     } catch (err) {
       setBannerError(errorText(err));
     }
@@ -395,8 +396,15 @@ function WorkspaceTabApp() {
           </div>
           {activeConn && state.schema && state.schema.tables.length > 0 && (
             <div className="sidebar-foot">
-              <button type="button" className="btn-secondary btn-xs full-w" onClick={() => void handleSendCheckedSchema()}>
-                {checkedTables.length > 0 ? `Ask agent (${checkedTables.length} tables)` : "Send schema to agent"}
+              <button
+                type="button"
+                className="btn-secondary btn-xs full-w"
+                onClick={() => void handleSendCheckedSchema()}
+                title={COMPOSER_HINT}
+              >
+                {checkedTables.length === 0
+                  ? "Ask agent about the schema…"
+                  : `Ask agent about ${checkedTables.length} ${checkedTables.length === 1 ? "table" : "tables"}…`}
               </button>
             </div>
           )}
@@ -485,7 +493,7 @@ function WorkspaceTabApp() {
               {state.lastQuery ? (
                 <>
                   <SqlCaption dialect={activeConn.dialect} connectionName={activeConn.name} sql={state.lastQuery.sql} />
-                  <DataGrid result={state.lastQuery.result} sql={state.lastQuery.sql} onAskAgent={(text) => void handleAskAgent(text)} />
+                  <DataGrid result={state.lastQuery.result} sql={state.lastQuery.sql} onAskAgent={(text) => void putInComposer(text)} asksInComposer />
                 </>
               ) : (
                 <div className="empty-card">Click a table on the left to preview it, or write SQL and press ⌘↵ to run it read-only.</div>
@@ -499,7 +507,6 @@ function WorkspaceTabApp() {
                 selectedTables={checkedTables}
                 onSelectedTablesChange={setCheckedTables}
                 onBrowseTable={handleBrowseTable}
-                onAskAgent={(text) => void handleAskAgent(text)}
               />
             ) : (
               <div className="empty-card">
@@ -513,7 +520,7 @@ function WorkspaceTabApp() {
             state.lastExplain ? (
               <>
                 <SqlCaption dialect={activeConn.dialect} connectionName={activeConn.name} sql={state.lastExplain.sql} />
-                <ExplainTree plan={state.lastExplain.plan} sql={state.lastExplain.sql} onAskAgent={(text) => void handleAskAgent(text)} />
+                <ExplainTree plan={state.lastExplain.plan} sql={state.lastExplain.sql} onAskAgent={(text) => void putInComposer(text)} asksInComposer />
               </>
             ) : (
               <div className="empty-card">Run Explain on a query in the Query tab to visualize the execution plan tree.</div>

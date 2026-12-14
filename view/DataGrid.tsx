@@ -1,10 +1,12 @@
 import { useMemo, useState } from "react";
 import type { QueryResult } from "../sequel/model.ts";
+import { COMPOSER_HINT } from "./composer-hint.ts";
 
 interface DataGridProps {
   result: QueryResult;
   sql?: string;
   onAskAgent?(promptText: string): void;
+  asksInComposer?: boolean;
 }
 
 interface SelectedCell {
@@ -59,7 +61,7 @@ function toMarkdown(columns: string[], rows: Record<string, unknown>[]): string 
 }
 
 /** Sortable, filterable SQL result grid with JSON cell inspector and CSV/JSON/Markdown export. */
-export function DataGrid({ result, sql, onAskAgent }: DataGridProps) {
+export function DataGrid({ result, sql, onAskAgent, asksInComposer = false }: DataGridProps) {
   const [filter, setFilter] = useState("");
   const [sortCol, setSortCol] = useState<string | null>(null);
   const [sortDir, setSortDir] = useState<"asc" | "desc">("asc");
@@ -166,8 +168,13 @@ export function DataGrid({ result, sql, onAskAgent }: DataGridProps) {
             MD
           </button>
           {onAskAgent && (
-            <button type="button" className="btn-secondary btn-xs" onClick={handleAsk}>
-              Ask agent
+            <button
+              type="button"
+              className="btn-secondary btn-xs"
+              onClick={handleAsk}
+              title={asksInComposer ? COMPOSER_HINT : undefined}
+            >
+              {asksInComposer ? "Ask agent…" : "Ask agent"}
             </button>
           )}
         </div>

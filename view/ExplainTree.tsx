@@ -1,10 +1,12 @@
 import { useState } from "react";
 import { DIALECT_META, type ExplainNode, type ExplainPlan } from "../sequel/model.ts";
+import { COMPOSER_HINT } from "./composer-hint.ts";
 
 interface ExplainTreeProps {
   plan: ExplainPlan;
   sql?: string;
   onAskAgent?(promptText: string): void;
+  asksInComposer?: boolean;
 }
 
 function ExplainBranch({ node, maxCost, depth }: { node: ExplainNode; maxCost: number; depth: number }) {
@@ -54,7 +56,7 @@ function ExplainBranch({ node, maxCost, depth }: { node: ExplainNode; maxCost: n
 }
 
 /** Visual EXPLAIN / EXPLAIN ANALYZE plan tree with cost bars and scan bottleneck callouts. */
-export function ExplainTree({ plan, sql, onAskAgent }: ExplainTreeProps) {
+export function ExplainTree({ plan, sql, onAskAgent, asksInComposer = false }: ExplainTreeProps) {
   const [showRaw, setShowRaw] = useState(false);
 
   const maxCost = Math.max(
@@ -93,8 +95,13 @@ export function ExplainTree({ plan, sql, onAskAgent }: ExplainTreeProps) {
             {showRaw ? "Hide raw" : "Raw plan"}
           </button>
           {onAskAgent && (
-            <button type="button" className="btn-secondary btn-xs" onClick={handleOptimize}>
-              Ask agent to optimize
+            <button
+              type="button"
+              className="btn-secondary btn-xs"
+              onClick={handleOptimize}
+              title={asksInComposer ? COMPOSER_HINT : undefined}
+            >
+              {asksInComposer ? "Ask agent to optimize…" : "Ask agent to optimize"}
             </button>
           )}
         </div>
