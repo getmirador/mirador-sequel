@@ -77,16 +77,47 @@ describe("the Sequel tab's SQL editor", () => {
     await page.keyboard.press("ControlOrMeta+Shift+Enter");
     await waitUntil(() => lastActionOf("explain-query")?.sql === "SELECT id FROM products;", "the selected line is explained");
 
-    await page.getByRole("tab", { name: "Query" }).click();
-    await runAll.waitFor();
-    await sqlEditorOf(page).focus();
+    await page.getByRole("tab", { name: "Explain", selected: true }).waitFor();
+    const runsBefore = actionsOf("run-query").length;
+    await page.keyboard.type("x");
     await page.keyboard.press("ControlOrMeta+Enter");
-    await waitUntil(() => lastActionOf("run-query")?.sql === "SELECT id FROM orders;\nSELECT id FROM products;", "all of it runs");
+    await Bun.sleep(300);
+    expect(actionsOf("run-query").length).toBe(runsBefore);
 
-    await page.keyboard.press("Shift+End");
+    await page.getByRole("tab", { name: "Query" }).click();
+    await sqlEditorOf(page).waitFor();
+    expect(await sqlShownIn(page)).toBe("SELECT id FROM orders;\nSELECT id FROM products;");
     await runSelection.waitFor();
+    await sqlEditorOf(page).focus();
     await page.keyboard.press("ArrowRight");
     await runAll.waitFor();
+    await page.keyboard.press("ControlOrMeta+Enter");
+    await waitUntil(() => lastActionOf("run-query")?.sql === "SELECT id FROM orders;\nSELECT id FROM products;", "all of it runs");
+    await page.close();
+  });
+
+  test("coming back from another tab finds the editor as it was left: text, selection, undo history and scroll", async () => {
+    const page = await openOn(/shop\.sqlite/, "orders");
+    const scroller = sqlEditorOf(page).locator("xpath=ancestor::*[contains(@class, 'cm-scroller')]");
+    const lines = Array.from({ length: 30 }, (_, i) => `SELECT ${i + 1} AS n UNION ALL`);
+    await typeSql(page, [...lines, "SELECT 31 AS n"].join("\n"));
+    await Bun.sleep(600);
+    await page.keyboard.type(" -- last");
+    await page.keyboard.press("Shift+Home");
+    await page.getByRole("button", { name: "▶ Run selection (⌘↵)" }).waitFor();
+    const scrolledTo = await scroller.evaluate((box) => box.scrollTop);
+    expect(scrolledTo).toBeGreaterThan(0);
+
+    await page.getByRole("tab", { name: /ER graph/ }).click();
+    await sqlEditorOf(page).waitFor({ state: "hidden" });
+    await page.getByRole("tab", { name: "Query" }).click();
+
+    await page.getByRole("button", { name: "▶ Run selection (⌘↵)" }).waitFor();
+    expect(await scroller.evaluate((box) => box.scrollTop)).toBe(scrolledTo);
+    await sqlEditorOf(page).focus();
+    await page.keyboard.press("ArrowRight");
+    await page.keyboard.press("ControlOrMeta+z");
+    await sqlEditorOf(page).locator(".cm-line", { hasText: /^SELECT 31 AS n$/ }).waitFor();
     await page.close();
   });
 

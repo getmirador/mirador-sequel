@@ -13,6 +13,7 @@ import type { OutsideEdit } from "./useConnectionDraft.ts";
 export interface SqlEditorHandle {
   /** The selected SQL when some is selected, otherwise all of it. */
   sqlToRun(): string;
+  blur(): void;
 }
 
 interface SqlEditorProps {
@@ -145,7 +146,20 @@ export function SqlEditor(props: SqlEditorProps) {
     view.current?.dispatch({ effects: language.reconfigure(sqlLanguage(props.dialect, props.schema)) });
   }, [props.dialect, props.schema]);
 
-  useImperativeHandle(props.handle, () => ({ sqlToRun: () => (view.current ? selectedOrAll(view.current.state) : latest.current.sql) }), []);
+  useImperativeHandle(
+    props.handle,
+    () => ({
+      sqlToRun: () => (view.current ? selectedOrAll(view.current.state) : latest.current.sql),
+      blur: () => {
+        const content = view.current?.contentDOM;
+        content?.blur();
+        // WebKit applies keys pressed elsewhere to a page selection left inside the editor, even once it lost focus.
+        const pageSelection = document.getSelection();
+        if (content && pageSelection?.anchorNode && content.contains(pageSelection.anchorNode)) pageSelection.removeAllRanges();
+      },
+    }),
+    [],
+  );
 
   return <div ref={host} className="sql-editor mono" />;
 }

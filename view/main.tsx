@@ -72,6 +72,10 @@ function WorkspaceTabApp() {
 
   useEffect(() => setCheckedTables([]), [activeConn?.id]);
 
+  useEffect(() => {
+    if (activeTab !== "query") sqlEditor.current?.blur();
+  }, [activeTab]);
+
   const loadSchemaShowingErrorsInSidebar = (connectionId: string, forceRefresh = false) =>
     sendAction({ type: "load-schema", connectionId, forceRefresh }).catch(() => {});
 
@@ -470,129 +474,132 @@ function WorkspaceTabApp() {
                 </button>
               </div>
             </div>
-          ) : activeTab === "query" ? (
-            <div className="query-workspace">
-              <div className="sql-editor-wrap">
-                <Suspense fallback={<div className="sql-editor" />}>
-                  <SqlEditor
-                    handle={sqlEditor}
-                    connectionId={sqlConnectionId ?? ""}
-                    sql={sqlText}
-                    outsideEdit={outsideEdit}
-                    dialect={activeConn.dialect}
-                    schema={state.schema}
-                    placeholder="Write SQL. ⌘↵ runs it read-only, or just the selected part; ⇧⌘↵ explains it."
-                    onType={editSql}
-                    onRun={() => void handleRunQuery()}
-                    onExplain={() => void handleExplain(false)}
-                    onSelectionChange={setSqlSelected}
-                  />
-                </Suspense>
-                <div className="sql-bar">
-                  <button type="button" className="btn-primary btn-xs" disabled={isBusy} onClick={() => void handleRunQuery()}>
-                    {isBusy ? "Running…" : sqlSelected ? "▶ Run selection (⌘↵)" : "▶ Run (⌘↵)"}
-                  </button>
-                  <button type="button" className="btn-secondary btn-xs" disabled={isBusy} onClick={() => void handleExplain(false)}>
-                    Explain
-                  </button>
-                  {activeConn.dialect === "postgres" && (
-                    <button type="button" className="btn-ghost btn-xs" disabled={isBusy} onClick={() => void handleExplain(true)}>
-                      Explain analyze
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="btn-secondary btn-xs"
-                    disabled={isBusy || activeConn.readOnly}
-                    onClick={() => void handleDryRunWrite()}
-                    title="Dry-run INSERT/UPDATE/DELETE/DDL inside a rollback transaction or temp copy and preview row diffs"
-                  >
-                    Dry-run write
-                  </button>
-
-                  {connectionHistory.length > 0 && (
-                    <select
-                      className="history-select mono"
-                      value=""
-                      onChange={(e) => {
-                        if (e.target.value) replaceSql(e.target.value);
-                      }}
-                      aria-label="Recent SQL queries"
-                    >
-                      <option value="">History ({connectionHistory.length})…</option>
-                      {connectionHistory.map((h) => (
-                        <option key={h.id} value={h.sql}>
-                          {h.fromChat ? "chat · " : ""}
-                          {h.error ? "✗ " : `${h.rowCount}r · `}
-                          {h.sql.replace(/\s+/g, " ").slice(0, 70)}
-                        </option>
-                      ))}
-                    </select>
-                  )}
-                </div>
-              </div>
-
-              {state.lastQuery ? (
-                <>
-                  <SqlCaption dialect={activeConn.dialect} connectionName={activeConn.name} sql={state.lastQuery.sql} />
-                  <DataGrid result={state.lastQuery.result} sql={state.lastQuery.sql} onAskAgent={(text) => void putInComposer(text)} asksInComposer />
-                </>
-              ) : (
-                <div className="empty-card">Click a table on the left to preview it, or write SQL and press ⌘↵ to run it read-only.</div>
-              )}
-            </div>
-          ) : activeTab === "er" ? (
-            state.schema ? (
-              <ErGraph
-                connectionName={activeConn.name}
-                schema={state.schema}
-                selectedTables={checkedTables}
-                onSelectedTablesChange={setCheckedTables}
-                onBrowseTable={handleBrowseTable}
-              />
-            ) : (
-              <div className="empty-card">
-                <p>Load the schema to draw the ER graph.</p>
-                <button type="button" className="btn-secondary btn-xs" disabled={isBusy} onClick={() => void loadSchemaShowingErrorsInSidebar(activeConn.id, true)}>
-                  Load schema
-                </button>
-              </div>
-            )
-          ) : activeTab === "explain" ? (
-            state.lastExplain ? (
-              <>
-                <SqlCaption dialect={activeConn.dialect} connectionName={activeConn.name} sql={state.lastExplain.sql} />
-                <ExplainTree plan={state.lastExplain.plan} sql={state.lastExplain.sql} onAskAgent={(text) => void putInComposer(text)} asksInComposer />
-              </>
-            ) : (
-              <div className="empty-card">Run Explain on a query in the Query tab to visualize the execution plan tree.</div>
-            )
           ) : (
-            <div className="proposals-list">
-              {state.proposals.length === 0 ? (
-                <div className="empty-card">
-                  No mutation proposals yet. Ask your agent to propose a data/schema change (via <code>db_propose</code>) or click <strong>Dry-run write</strong> in the Query tab.
+            <>
+              <div className="query-workspace" hidden={activeTab !== "query"}>
+                <div className="sql-editor-wrap">
+                  <Suspense fallback={<div className="sql-editor" />}>
+                    <SqlEditor
+                      handle={sqlEditor}
+                      connectionId={sqlConnectionId ?? ""}
+                      sql={sqlText}
+                      outsideEdit={outsideEdit}
+                      dialect={activeConn.dialect}
+                      schema={state.schema}
+                      placeholder="Write SQL. ⌘↵ runs it read-only, or just the selected part; ⇧⌘↵ explains it."
+                      onType={editSql}
+                      onRun={() => void handleRunQuery()}
+                      onExplain={() => void handleExplain(false)}
+                      onSelectionChange={setSqlSelected}
+                    />
+                  </Suspense>
+                  <div className="sql-bar">
+                    <button type="button" className="btn-primary btn-xs" disabled={isBusy} onClick={() => void handleRunQuery()}>
+                      {isBusy ? "Running…" : sqlSelected ? "▶ Run selection (⌘↵)" : "▶ Run (⌘↵)"}
+                    </button>
+                    <button type="button" className="btn-secondary btn-xs" disabled={isBusy} onClick={() => void handleExplain(false)}>
+                      Explain
+                    </button>
+                    {activeConn.dialect === "postgres" && (
+                      <button type="button" className="btn-ghost btn-xs" disabled={isBusy} onClick={() => void handleExplain(true)}>
+                        Explain analyze
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="btn-secondary btn-xs"
+                      disabled={isBusy || activeConn.readOnly}
+                      onClick={() => void handleDryRunWrite()}
+                      title="Dry-run INSERT/UPDATE/DELETE/DDL inside a rollback transaction or temp copy and preview row diffs"
+                    >
+                      Dry-run write
+                    </button>
+
+                    {connectionHistory.length > 0 && (
+                      <select
+                        className="history-select mono"
+                        value=""
+                        onChange={(e) => {
+                          if (e.target.value) replaceSql(e.target.value);
+                        }}
+                        aria-label="Recent SQL queries"
+                      >
+                        <option value="">History ({connectionHistory.length})…</option>
+                        {connectionHistory.map((h) => (
+                          <option key={h.id} value={h.sql}>
+                            {h.fromChat ? "chat · " : ""}
+                            {h.error ? "✗ " : `${h.rowCount}r · `}
+                            {h.sql.replace(/\s+/g, " ").slice(0, 70)}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                  </div>
                 </div>
-              ) : (
-                state.proposals.map((prop) => (
-                  <ProposalCard
-                    key={prop.id}
-                    proposal={prop}
-                    busy={isBusy}
-                    onApply={async (id) => {
-                      await runAction<{ proposal: MutationProposal }>({ type: "apply-proposal", proposalId: id }, ({ proposal }) =>
-                        setInfoNotice(resolvedNotice(proposal)),
-                      );
-                    }}
-                    onReject={async (id, note) => {
-                      await runAction<{ proposal: MutationProposal }>({ type: "reject-proposal", proposalId: id, note }, ({ proposal }) =>
-                        setInfoNotice(resolvedNotice(proposal)),
-                      );
-                    }}
+
+                {state.lastQuery ? (
+                  <>
+                    <SqlCaption dialect={activeConn.dialect} connectionName={activeConn.name} sql={state.lastQuery.sql} />
+                    <DataGrid result={state.lastQuery.result} sql={state.lastQuery.sql} onAskAgent={(text) => void putInComposer(text)} asksInComposer />
+                  </>
+                ) : (
+                  <div className="empty-card">Click a table on the left to preview it, or write SQL and press ⌘↵ to run it read-only.</div>
+                )}
+              </div>
+              {activeTab === "er" ? (
+                state.schema ? (
+                  <ErGraph
+                    connectionName={activeConn.name}
+                    schema={state.schema}
+                    selectedTables={checkedTables}
+                    onSelectedTablesChange={setCheckedTables}
+                    onBrowseTable={handleBrowseTable}
                   />
-                ))
-              )}
-            </div>
+                ) : (
+                  <div className="empty-card">
+                    <p>Load the schema to draw the ER graph.</p>
+                    <button type="button" className="btn-secondary btn-xs" disabled={isBusy} onClick={() => void loadSchemaShowingErrorsInSidebar(activeConn.id, true)}>
+                      Load schema
+                    </button>
+                  </div>
+                )
+              ) : activeTab === "explain" ? (
+                state.lastExplain ? (
+                  <>
+                    <SqlCaption dialect={activeConn.dialect} connectionName={activeConn.name} sql={state.lastExplain.sql} />
+                    <ExplainTree plan={state.lastExplain.plan} sql={state.lastExplain.sql} onAskAgent={(text) => void putInComposer(text)} asksInComposer />
+                  </>
+                ) : (
+                  <div className="empty-card">Run Explain on a query in the Query tab to visualize the execution plan tree.</div>
+                )
+              ) : activeTab === "proposals" ? (
+                <div className="proposals-list">
+                  {state.proposals.length === 0 ? (
+                    <div className="empty-card">
+                      No mutation proposals yet. Ask your agent to propose a data/schema change (via <code>db_propose</code>) or click <strong>Dry-run write</strong> in the Query tab.
+                    </div>
+                  ) : (
+                    state.proposals.map((prop) => (
+                      <ProposalCard
+                        key={prop.id}
+                        proposal={prop}
+                        busy={isBusy}
+                        onApply={async (id) => {
+                          await runAction<{ proposal: MutationProposal }>({ type: "apply-proposal", proposalId: id }, ({ proposal }) =>
+                            setInfoNotice(resolvedNotice(proposal)),
+                          );
+                        }}
+                        onReject={async (id, note) => {
+                          await runAction<{ proposal: MutationProposal }>({ type: "reject-proposal", proposalId: id, note }, ({ proposal }) =>
+                            setInfoNotice(resolvedNotice(proposal)),
+                          );
+                        }}
+                      />
+                    ))
+                  )}
+                </div>
+              ) : null}
+            </>
           )}
         </main>
       </div>

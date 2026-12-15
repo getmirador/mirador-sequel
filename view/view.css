@@ -419,6 +419,9 @@ button {
   flex: 1;
   min-height: 0;
 }
+.query-workspace[hidden] {
+  display: none;
+}
 .sql-editor-wrap {
   display: flex;
   flex-direction: column;
