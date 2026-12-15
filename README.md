@@ -18,7 +18,7 @@ A [Mirador](https://github.com/sodre90/mirador) plugin bringing a **multi-databa
 ## Features
 
 - **Zero-config discovery & host-only credentials:** Scans your workspace for SQLite/DuckDB files, `.env` URLs/variables, and `docker-compose.yml` services. Passwords and auth tokens stay strictly on the host and are redacted from UI state, canvas cards, MCP outputs, and error messages.
-- **TLS when the server offers it:** MySQL and MariaDB connections that set no TLS mode, on the connection or in its URL (`ssl-mode=DISABLED`, `sslmode=require`, …), use TLS when the server offers it, without checking its certificate. That stops eavesdropping but not an active man in the middle; add `ssl-mode=VERIFY_IDENTITY` to the URL to check the certificate.
+- **TLS when the server offers it:** MySQL, MariaDB and SQL Server connections that set no TLS mode, on the connection or in its URL (`ssl-mode=DISABLED`, `sslmode=require`, `encrypt=false`, …), use TLS when the server offers it, without checking its certificate, and go on without TLS when the server's TLS handshake fails. That stops eavesdropping but not an active man in the middle. Add `ssl-mode=VERIFY_IDENTITY` to a MySQL URL to check the certificate, or `encrypt=true` to a SQL Server URL to give up when the handshake fails rather than go on without TLS.
 - **SQL Workbench tab:** Schema Explorer sidebar, SQL editor with highlighting and table and column completion (`⌘↵` to run, `⌘⇧↵` to EXPLAIN; Run, Explain and Dry-run take just the selected part when there is one), sortable/filterable Data Grid with JSON Cell Inspector and CSV/JSON/Markdown copy, interactive SVG ER diagram with foreign-key connectors, visual EXPLAIN tree with full-scan warnings, and pending Proposals queue.
 - **Strictly read-only agent tools (`plugin_load`):**
   - `db_connections`, `db_schema`, `db_query` (also `/sequel:db_query`), and `db_explain` run strictly read-only with lexer-level SQL guards and DB-level read-only transactions.
@@ -31,6 +31,6 @@ A [Mirador](https://github.com/sodre90/mirador) plugin bringing a **multi-databa
 bun install
 bun run typecheck
 bun run test
-SEQUEL_DOCKER_TESTS=1 bun test tests/docker-pg-mysql.test.ts   # optional live Docker PostgreSQL, MySQL and MariaDB tests
+SEQUEL_DOCKER_TESTS=1 bun test docker   # optional live Docker PostgreSQL, MySQL, MariaDB and SQL Server tests
 bun run build
 ```

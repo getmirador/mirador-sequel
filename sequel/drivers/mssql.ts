@@ -1,3 +1,4 @@
+import { isIP } from "node:net";
 import { computeTableRowDiffs } from "../diff-engine.ts";
 import { parseTextExplain } from "../explain-parser.ts";
 import {
@@ -20,22 +21,31 @@ import type { ApplyResult, DbAdapter, DryRunResult, QueryOptions } from "./types
 const DEFAULT_MAX_ROWS = 200;
 const SNAPSHOT_CAP = 5000;
 
+type Encryption = NonNullable<ConnectionSecret["tls"]>;
+
 interface MssqlParams {
   server: string;
   port: number;
   database: string;
   username: string;
   password: string;
-  encrypt: boolean;
+  encryption: Encryption;
 }
 
-function resolveMssql(conn: ConnectionSecret): MssqlParams {
+function encryptionNamedIn(url: URL): Encryption | undefined {
+  const named = [...url.searchParams].find(([key]) => key.toLowerCase() === "encrypt")?.[1].toLowerCase();
+  if (named === "false" || named === "0") return "disable";
+  if (named === "true" || named === "1") return "require";
+  return undefined;
+}
+
+export function resolveMssql(conn: ConnectionSecret): MssqlParams {
   let server = conn.host || "127.0.0.1";
   let port = conn.port ?? 1433;
   let database = conn.database || "master";
   let username = conn.username || "sa";
   let password = conn.password || "";
-  let encrypt = conn.tls === "require";
+  let encryptionInUrl: Encryption | undefined;
 
   if (conn.url) {
     const normalized = conn.url.replace(/^(?:mssql|sqlserver):\/\//i, "http://");
@@ -45,12 +55,11 @@ function resolveMssql(conn: ConnectionSecret): MssqlParams {
     if (parsed.pathname && parsed.pathname !== "/") database = decodeURIComponent(parsed.pathname.slice(1));
     if (parsed.username) username = decodeURIComponent(parsed.username);
     if (parsed.password) password = decodeURIComponent(parsed.password);
-    const enc = parsed.searchParams.get("encrypt");
-    if (enc === "true" || enc === "1") encrypt = true;
-    else if (enc === "false" || enc === "0") encrypt = false;
+    encryptionInUrl = encryptionNamedIn(parsed);
   }
 
-  return { server, port, database, username, password, encrypt };
+  // Azure SQL refuses a client that doesn't encrypt.
+  return { server, port, database, username, password, encryption: conn.tls ?? encryptionInUrl ?? "prefer" };
 }
 
 interface TediousExecResult {
@@ -59,83 +68,115 @@ interface TediousExecResult {
   rowCount: number;
 }
 
+type Tedious = typeof import("tedious");
+type TediousConnection = InstanceType<Tedious["Connection"]>;
+
+function connectTo(tedious: Tedious, params: MssqlParams, encrypt: boolean, timeoutMs: number): Promise<TediousConnection> {
+  const connection = new tedious.Connection({
+    server: params.server,
+    authentication: {
+      type: "default",
+      options: {
+        userName: params.username,
+        password: params.password,
+      },
+    },
+    options: {
+      port: params.port,
+      database: params.database,
+      encrypt,
+      trustServerCertificate: true,
+      // Bun refuses an IP address as the TLS server name, which tedious sends for a server reached by IP. With the
+      // certificate unchecked, the name only fills SNI, which SQL Server doesn't pick its certificate by.
+      ...(isIP(params.server) ? { serverName: "localhost" } : {}),
+      connectTimeout: Math.min(15_000, timeoutMs),
+      requestTimeout: timeoutMs,
+      rowCollectionOnRequestCompletion: false,
+    },
+  });
+  return new Promise((resolve, reject) => connection.connect((err) => (err ? reject(err) : resolve(connection))));
+}
+
+/** tedious words a socket error while it connects or negotiates TLS "Failed to connect to …", and one after that "Connection
+ * lost - …". A connection can't hang up before it's made, so a hang-up worded the first way broke off the TLS handshake, as a
+ * server that speaks only TLS versions Bun doesn't does. */
+function brokeOffTlsHandshake(err: unknown): boolean {
+  const { code, message, cause } = (err ?? {}) as { code?: unknown; message?: unknown; cause?: { code?: unknown } };
+  return code === "ESOCKET" && cause?.code === "ECONNRESET" && String(message).startsWith("Failed to connect to");
+}
+
+const refusedForNotEncrypting = (err: unknown) => (err as { code?: unknown } | null)?.code === "EENCRYPT";
+
+/** tedious starts TLS only when the server offers it, as "prefer" does elsewhere. A server whose TLS handshake fails is
+ * reached without TLS, as Sequel reached it before it encrypted by default, unless TLS was asked for. */
+export async function connectPreferringTls(tedious: Tedious, params: MssqlParams, timeoutMs: number): Promise<TediousConnection> {
+  try {
+    return await connectTo(tedious, params, params.encryption !== "disable", timeoutMs);
+  } catch (err) {
+    if (params.encryption !== "prefer" || !brokeOffTlsHandshake(err)) throw err;
+    // A server that requires TLS refuses the retry with "set 'encrypt' to true", which misleads: it was on.
+    return connectTo(tedious, params, false, timeoutMs).catch((plainErr) => {
+      throw refusedForNotEncrypting(plainErr) ? err : plainErr;
+    });
+  }
+}
+
+/** A tedious connection runs one request at a time, so requests sent while one runs wait their turn. */
+function requestQueueOn(tedious: Tedious, connection: TediousConnection) {
+  let lastRequest: Promise<unknown> = Promise.resolve();
+
+  const send = (sql: string): Promise<TediousExecResult> =>
+    new Promise((resExec, rejExec) => {
+      const columns: QueryColumn[] = [];
+      const rows: Record<string, unknown>[] = [];
+      const req = new tedious.Request(sql, (err, rowCount) => {
+        if (err) rejExec(err);
+        else resExec({ columns, rows, rowCount: rowCount ?? rows.length });
+      });
+      req.on("columnMetadata", (meta) => {
+        if (columns.length === 0) {
+          const list = Array.isArray(meta) ? meta : Object.values(meta);
+          for (const m of list) {
+            columns.push({ name: m.colName, type: m.type?.name });
+          }
+        }
+      });
+      req.on("row", (rowCols) => {
+        const obj: Record<string, unknown> = {};
+        for (const col of rowCols) {
+          obj[col.metadata.colName] = normalizeCellValue(col.value);
+        }
+        rows.push(obj);
+      });
+      connection.execSqlBatch(req);
+    });
+
+  return {
+    exec(sql: string): Promise<TediousExecResult> {
+      const request = lastRequest.then(() => send(sql));
+      lastRequest = request.catch(() => {});
+      return request;
+    },
+    /** Settles once no request runs or waits, so closing the connection then cuts none off. */
+    idle: () => lastRequest,
+  };
+}
+
 async function withMssqlConnection<T>(
   conn: ConnectionSecret,
   fn: (exec: (sql: string) => Promise<TediousExecResult>) => Promise<T>,
   timeoutMs = 15_000,
 ): Promise<T> {
   const tedious = await import("tedious");
-  const params = resolveMssql(conn);
-
-  return new Promise<T>((resolve, reject) => {
-    const connection = new tedious.Connection({
-      server: params.server,
-      authentication: {
-        type: "default",
-        options: {
-          userName: params.username,
-          password: params.password,
-        },
-      },
-      options: {
-        port: params.port,
-        database: params.database,
-        encrypt: params.encrypt,
-        trustServerCertificate: true,
-        connectTimeout: Math.min(15_000, timeoutMs),
-        requestTimeout: timeoutMs,
-        rowCollectionOnRequestCompletion: false,
-      },
-    });
-
-    const exec = (sql: string): Promise<TediousExecResult> =>
-      new Promise((resExec, rejExec) => {
-        const columns: QueryColumn[] = [];
-        const rows: Record<string, unknown>[] = [];
-        const req = new tedious.Request(sql, (err, rowCount) => {
-          if (err) rejExec(err);
-          else resExec({ columns, rows, rowCount: rowCount ?? rows.length });
-        });
-        req.on("columnMetadata", (meta) => {
-          if (columns.length === 0) {
-            const list = Array.isArray(meta) ? meta : Object.values(meta);
-            for (const m of list) {
-              columns.push({ name: m.colName, type: m.type?.name });
-            }
-          }
-        });
-        req.on("row", (rowCols) => {
-          const obj: Record<string, unknown> = {};
-          for (const col of rowCols) {
-            obj[col.metadata.colName] = normalizeCellValue(col.value);
-          }
-          rows.push(obj);
-        });
-        connection.execSql(req);
-      });
-
-    connection.on("connect", (err) => {
-      if (err) {
-        reject(err);
-        return;
-      }
-      fn(exec)
-        .then((val) => {
-          connection.close();
-          resolve(val);
-        })
-        .catch((runErr) => {
-          connection.close();
-          reject(runErr);
-        });
-    });
-
-    connection.on("error", (err) => {
-      reject(err);
-    });
-
-    connection.connect();
-  });
+  const connection = await connectPreferringTls(tedious, resolveMssql(conn), timeoutMs);
+  const lost = new Promise<never>((_, reject) => connection.on("error", reject));
+  const requests = requestQueueOn(tedious, connection);
+  try {
+    return await Promise.race([fn(requests.exec), lost]);
+  } finally {
+    await requests.idle();
+    connection.close();
+  }
 }
 
 /** Lazy-loaded pure-JS Microsoft SQL Server / Azure SQL adapter via tedious. */
