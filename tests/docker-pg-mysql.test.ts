@@ -20,6 +20,14 @@ async function waitUntilReady(fn: () => Promise<unknown>, timeoutMs = 45_000): P
   throw lastErr ?? new Error("Timed out waiting for container database.");
 }
 
+/** Closing a pool ends its server sessions asynchronously, so the count may lag the close by a moment. */
+async function untilNoSessions(sessions: () => Promise<number>): Promise<void> {
+  await waitUntilReady(async () => {
+    const open = await sessions();
+    if (open > 0) throw new Error(`${open} sessions of the released pool are still open.`);
+  }, 5_000);
+}
+
 async function runDocker(args: string[]): Promise<string> {
   const proc = Bun.spawn(["docker", ...args], { stdin: "ignore", stdout: "pipe", stderr: "pipe" });
   const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
@@ -106,6 +114,29 @@ describe.skipIf(!RUN_PG)("Sequel live Docker PostgreSQL integration", () => {
       await pgAdapter.applyMutation(pgConn, "UPDATE accounts SET tier = 'enterprise' WHERE email = 'a@test.io'");
       const nowEnterprise = await pgAdapter.runReadOnlyQuery(pgConn, "SELECT tier FROM accounts WHERE email = 'a@test.io'");
       expect(nowEnterprise.rows[0]?.tier).toBe("enterprise");
+    },
+    30_000,
+  );
+
+  test(
+    "PostgreSQL: releasing a connection ends its sessions on the server",
+    async () => {
+      await pgAdapter.applyMutation(pgConn, "CREATE ROLE watcher LOGIN PASSWORD 'watcherpw' IN ROLE pg_read_all_stats");
+      const watcher: ConnectionSecret = { ...pgConn, id: "docker-pg-watcher", url: `postgres://watcher:watcherpw@127.0.0.1:${pgPort}/sequeldb` };
+      // The server's own background workers, such as the logical replication launcher, run as the bootstrap user sequel.
+      const sessionsOfSequel = async () => {
+        const { rows } = await pgAdapter.runReadOnlyQuery(
+          watcher,
+          "SELECT count(*)::int AS sessions FROM pg_stat_activity WHERE usename = 'sequel' AND backend_type = 'client backend'",
+        );
+        return Number(rows[0]?.sessions);
+      };
+      await pgAdapter.runReadOnlyQuery(pgConn, "SELECT 1");
+      expect(await sessionsOfSequel()).toBeGreaterThan(0);
+
+      await pgAdapter.release(pgConn);
+
+      await untilNoSessions(sessionsOfSequel);
     },
     30_000,
   );
