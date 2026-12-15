@@ -5,7 +5,8 @@
   "scripts": {
     "build": "bun scripts/build-view.ts",
     "typecheck": "tsc --noEmit",
-    "test": "bun test tests"
+    "test": "bun test tests",
+    "test:ui": "bun run build && bun test ui --timeout 60000 && SEQUEL_UI_BROWSER=webkit bun test ui --timeout 60000"
   },
   "dependencies": {
     "react": "19",
@@ -17,6 +18,7 @@
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "@types/tedious": "^4.0.14",
+    "playwright": "1.66.0",
     "typescript": "^5.9.0"
   }
 }

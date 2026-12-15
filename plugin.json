@@ -25,5 +25,5 @@
       "default": "beside"
     }
   ],
-  "build": "bun install --frozen-lockfile && bun run build"
+  "build": "bun install --frozen-lockfile --production && bun run build"
 }

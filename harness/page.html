@@ -1,0 +1,61 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style id="mirador-theme"></style>
+<script>
+  const params = new URLSearchParams(location.search);
+  const theme = params.get("theme") === "dark" ? "dark" : "light";
+  const palette = {
+    light: { bg: "#ffffff", panel: "#ffffff", "panel-2": "#f6f6f8", border: "#e7e7eb", text: "#1a1b20", muted: "#62656e", faint: "#9a9ca4", accent: "#5b5bd6", "accent-text": "#ffffff", "accent-soft": "#efeffc", danger: "#d93d42", ok: "#2e9e6b", warn: "#c4751f", "code-bg": "#f6f6f8" },
+    dark: { bg: "#121317", panel: "#15161a", "panel-2": "#1c1d22", border: "#25262c", text: "#e4e5e9", muted: "#8d909a", faint: "#62656e", accent: "#7272ea", "accent-text": "#ffffff", "accent-soft": "#202040", danger: "#ec5d62", ok: "#3fb57f", warn: "#eba24a", "code-bg": "#1c1d22" },
+  }[theme];
+  const variables = Object.entries(palette).map(([name, value]) => `--mirador-${name}:${value}`);
+  variables.push(`--mirador-font:"Inter var", Inter, -apple-system, BlinkMacSystemFont, system-ui, "Segoe UI", sans-serif`);
+  variables.push(`--mirador-mono:ui-monospace, "SF Mono", "JetBrains Mono", Menlo, monospace`, `--mirador-font-scale:1`);
+  document.getElementById("mirador-theme").textContent = `:root{color-scheme:${theme} !important;${variables.join(";")}}`;
+
+  const place = params.get("place") === "canvas" ? "canvas" : "tab";
+  const itemId = params.get("item");
+  const stateListeners = new Set();
+  const itemListeners = new Set();
+  let lastState = null;
+  let lastItem = null;
+  const context = { conversationId: "conversation-1", workspaceId: "__WORKSPACE_ID__" };
+  const socket = new WebSocket(`ws://${location.host}/ws`);
+  socket.onopen = () => socket.send(JSON.stringify({ item: itemId }));
+  socket.onmessage = (event) => {
+    const message = JSON.parse(event.data);
+    if (message.type === "state") {
+      lastState = message.state;
+      stateListeners.forEach((listener) => listener(message.state));
+    }
+    if (message.type === "item" && message.item.id === itemId) {
+      lastItem = message.item;
+      itemListeners.forEach((listener) => listener(message.item, context));
+    }
+  };
+  const post = async (path, body) => {
+    const response = await fetch(path, { method: "POST", body: JSON.stringify(body) });
+    const json = await response.json();
+    if (json.error !== undefined) throw new Error(json.error);
+    return json.reply;
+  };
+  window.mirador = Object.freeze({
+    place,
+    onState(listener) { stateListeners.add(listener); if (lastState) listener(lastState); return () => stateListeners.delete(listener); },
+    onItem(listener) { itemListeners.add(listener); if (lastItem) listener(lastItem, context); return () => itemListeners.delete(listener); },
+    send: (action) => (place === "canvas" ? post("/item-action", { itemId, action }) : post("/action", { action })),
+    prompt: (text) => post("/prompt", { text }),
+    startConversation: (text) => post("/prompt", { text }),
+    addToComposer: (text) => post("/composer", { text }),
+    openLink() {},
+    setFullscreen() {},
+  });
+</script>
+</head>
+<body>
+<div id="root"></div>
+<script type="module" src="/view.js"></script>
+</body>
+</html>
