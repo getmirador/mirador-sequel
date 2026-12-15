@@ -26,7 +26,7 @@ const STATE_KEY = "sequel:workspace-state:v1";
 const SECRETS_KEY = "sequel:workspace-secrets:v1";
 const DRAFTS_KEY = "sequel:drafts:v1";
 const MAX_HISTORY = 30;
-const MAX_PROPOSALS = 25;
+const MAX_RESOLVED_PROPOSALS = 25;
 
 interface PersistedTabMeta {
   activeConnectionId: string | null;
@@ -149,6 +149,17 @@ function resolved(proposal: MutationProposal, outcome: Pick<MutationProposal, "s
   };
 }
 
+/** Every proposal the user can still act on, and the ones resolved most recently, whose cards and agents may still need to learn the outcome; in stored order. */
+function keptProposals(proposals: MutationProposal[]): MutationProposal[] {
+  const recentlyResolved = new Set(
+    proposals
+      .filter((proposal) => !proposalIsOpen(proposal))
+      .sort((a, b) => (b.resolvedAt ?? 0) - (a.resolvedAt ?? 0))
+      .slice(0, MAX_RESOLVED_PROPOSALS),
+  );
+  return proposals.filter((proposal) => proposalIsOpen(proposal) || recentlyResolved.has(proposal));
+}
+
 /** An Apply whose SQL ran and failed, with the failure stored on its proposal; any other error left the proposal as it was. */
 export class RecordedApplyFailure extends Error {}
 
@@ -186,7 +197,7 @@ export class SequelController {
   private writeMeta(storage: CanvasPluginStorage, meta: PersistedTabMeta) {
     storage.set(STATE_KEY, {
       ...meta,
-      proposals: meta.proposals.slice(0, MAX_PROPOSALS),
+      proposals: keptProposals(meta.proposals),
       history: meta.history.slice(0, MAX_HISTORY),
     });
   }
@@ -549,7 +560,7 @@ export class SequelController {
       };
 
       const meta = this.readMeta(storage);
-      meta.proposals = [proposal, ...meta.proposals].slice(0, MAX_PROPOSALS);
+      meta.proposals = [proposal, ...meta.proposals];
       this.writeMeta(storage, meta);
       return { connection: toPublicConnection(conn, null), proposal };
     } catch (err) {
