@@ -6,7 +6,7 @@ import { join } from "node:path";
 import host from "../host.ts";
 import { computeTableRowDiffs } from "../sequel/diff-engine.ts";
 import { discoverWorkspaceConnections } from "../sequel/discovery.ts";
-import { parseMySqlExplain, parsePostgresExplain, parseSqliteExplain, parseTextExplain } from "../sequel/explain-parser.ts";
+import { parseMssqlExplain, parseMySqlExplain, parsePostgresExplain, parseSqliteExplain, parseTextExplain } from "../sequel/explain-parser.ts";
 import { inferDialectFromTarget, redactUrl, scrubSecrets, toPublicConnection } from "../sequel/model.ts";
 import { analyzeSql, parseMutationTarget, splitStatements } from "../sequel/sql-guard.ts";
 
@@ -239,6 +239,86 @@ describe("Sequel core helpers, SQL guard, and discovery", () => {
     expect(constant?.operation).toBe("SCAN CONSTANT ROW");
     expect(values?.operation).toBe("SCAN 3-ROW VALUES CLAUSE");
     expect(automatic?.note).toContain("temporary index");
+    expect(plan.warnings).toEqual([]);
+  });
+
+  test("SQL Server SHOWPLAN_TEXT strips tree markers, nests under '|' branches, extracts OBJECT table/index/alias, and flags full scans", () => {
+    const plan = parseMssqlExplain([
+      "SELECT t.name, m.handle FROM teams t JOIN sales.members m ON m.team_id = t.id WHERE m.handle = 'alice'",
+      "  |--Hash Match(Inner Join, HASH:([t].[id])=([m].[team_id]))",
+      "       |--Clustered Index Scan(OBJECT:([master].[dbo].[teams].[PK__teams__3213E83F] AS [t]))",
+      "       |--Filter(WHERE:([m].[handle]='alice'))",
+      "       |    |--Clustered Index Scan(OBJECT:([master].[sales].[members].[PK__members__3213E83F] AS [m]), WHERE:([m].[team_id]=(1)))",
+      "       |--Table Scan(OBJECT:([master].[dbo].[audit_logs]))",
+    ]);
+
+    expect(plan.dialect).toBe("mssql");
+    expect(plan.rawText).toContain("SELECT t.name, m.handle");
+    expect(plan.root).toHaveLength(1);
+
+    const hashJoin = plan.root[0]!;
+    expect(hashJoin.operation).toBe("Hash Match");
+    expect(hashJoin.detail).toBe("Inner Join, HASH:([t].[id])=([m].[team_id])");
+    expect(hashJoin.warning).toBeUndefined();
+    expect(hashJoin.children).toHaveLength(3);
+
+    const [teamsScan, filter, logsScan] = hashJoin.children;
+    expect(teamsScan).toMatchObject({
+      operation: "Clustered Index Scan",
+      relation: "teams",
+      alias: "t",
+      index: "PK__teams__3213E83F",
+      warning: "Full table scan on teams",
+    });
+    expect(teamsScan?.detail).toBeUndefined();
+
+    expect(filter?.operation).toBe("Filter");
+    expect(filter?.detail).toBe("WHERE:([m].[handle]='alice')");
+    expect(filter?.children).toHaveLength(1);
+    expect(filter?.children[0]).toMatchObject({
+      operation: "Clustered Index Scan",
+      relation: "sales.members",
+      alias: "m",
+      index: "PK__members__3213E83F",
+      detail: "WHERE:([m].[team_id]=(1))",
+      warning: "Full table scan on sales.members",
+    });
+
+    expect(logsScan).toMatchObject({
+      operation: "Table Scan",
+      relation: "audit_logs",
+      warning: "Full table scan on audit_logs",
+    });
+    expect(logsScan?.index).toBeUndefined();
+    expect(logsScan?.detail).toBeUndefined();
+    expect(plan.warnings).toEqual([
+      "Full table scan on teams",
+      "Full table scan on sales.members",
+      "Full table scan on audit_logs",
+    ]);
+  });
+
+  test("SQL Server SHOWPLAN_TEXT does not flag seeks, non-clustered index scans, lookups, or constant scans, and handles escaped brackets", () => {
+    const plan = parseMssqlExplain([
+      "  |--Nested Loops(Inner Join, OUTER REFERENCES:([orders].[id]))",
+      "       |--Clustered Index Seek(OBJECT:([shop].[dbo].[my.orders].[PK]]1] AS [my.orders]), SEEK:([shop].[dbo].[my.orders].[id]=(42)) ORDERED FORWARD)",
+      "       |--Index Scan(OBJECT:([shop].[dbo].[items].[ix_items_order]), ORDERED FORWARD)",
+      "       |--Key Lookup(OBJECT:([shop].[dbo].[items].[PK_items]), SEEK:([shop].[dbo].[items].[id]=[Expr1002]) LOOKUP ORDERED FORWARD)",
+      "       |--Constant Scan",
+    ]);
+
+    const [seek, idxScan, lookup, constant] = plan.root[0]!.children;
+    expect(seek).toMatchObject({
+      operation: "Clustered Index Seek",
+      relation: "my.orders",
+      index: "PK]1",
+      detail: "SEEK:([shop].[dbo].[my.orders].[id]=(42)) ORDERED FORWARD",
+    });
+    expect(seek?.alias).toBeUndefined();
+    expect(idxScan).toMatchObject({ operation: "Index Scan", relation: "items", index: "ix_items_order", detail: "ORDERED FORWARD" });
+    expect(lookup).toMatchObject({ operation: "Key Lookup", relation: "items", index: "PK_items" });
+    expect(constant).toMatchObject({ operation: "Constant Scan" });
+    expect(constant?.detail).toBeUndefined();
     expect(plan.warnings).toEqual([]);
   });
 

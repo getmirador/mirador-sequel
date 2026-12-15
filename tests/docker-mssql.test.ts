@@ -109,7 +109,29 @@ describe.skipIf(!RUN_MSSQL)("Sequel live Docker SQL Server that forces encryptio
       await expect(adapter.runReadOnlyQuery(urlConn, "DELETE FROM teams")).rejects.toThrow();
 
       const plan = await adapter.explainQuery(urlConn, "SELECT * FROM members WHERE team_id = 1");
-      expect(nodesOf(plan.root).some((node) => node.operation.includes("Clustered Index Scan"))).toBe(true);
+      const scan = nodesOf(plan.root).find((node) => node.operation === "Clustered Index Scan");
+      expect(scan).toMatchObject({
+        operation: "Clustered Index Scan",
+        relation: "members",
+        warning: "Full table scan on members",
+      });
+      expect(scan?.index).toBeTruthy();
+      expect(plan.warnings).toContain("Full table scan on members");
+
+      const seekPlan = await adapter.explainQuery(urlConn, "SELECT * FROM members WHERE id = 1");
+      const seek = nodesOf(seekPlan.root).find((node) => node.operation === "Clustered Index Seek");
+      expect(seek).toMatchObject({ operation: "Clustered Index Seek", relation: "members" });
+      expect(seek?.index).toBeTruthy();
+      expect(seekPlan.warnings).toEqual([]);
+
+      const joinPlan = await adapter.explainQuery(
+        urlConn,
+        "SELECT t.name, m.handle FROM teams t JOIN members m ON m.team_id = t.id WHERE m.handle = 'alice'",
+      );
+      expect(joinPlan.root).toHaveLength(1);
+      expect(joinPlan.root[0]!.operation).not.toContain("|--");
+      expect(nodesOf(joinPlan.root).some((node) => node.relation === "teams")).toBe(true);
+      expect(nodesOf(joinPlan.root).some((node) => node.relation === "members")).toBe(true);
 
       const dry = await adapter.dryRunMutation(urlConn, "UPDATE teams SET seats = 25 WHERE name = 'core'");
       expect(dry.dryRunMode).toBe("transaction-rollback");

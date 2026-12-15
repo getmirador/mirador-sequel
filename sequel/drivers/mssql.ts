@@ -1,6 +1,6 @@
 import { isIP } from "node:net";
 import { computeTableRowDiffs } from "../diff-engine.ts";
-import { parseTextExplain } from "../explain-parser.ts";
+import { parseMssqlExplain } from "../explain-parser.ts";
 import {
   DIALECT_META,
   normalizeCellValue,
@@ -322,7 +322,7 @@ export class MssqlAdapter implements DbAdapter {
         await exec("SET SHOWPLAN_TEXT OFF").catch(() => {});
       }
     });
-    return parseTextExplain("mssql", lines);
+    return parseMssqlExplain(lines);
   }
 
   async dryRunMutation(conn: ConnectionSecret, sql: string, options: { maxDiffRows?: number } = {}): Promise<DryRunResult> {

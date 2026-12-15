@@ -279,7 +279,139 @@ export function parseSqliteExplain(rows: Record<string, unknown>[], sql = ""): E
   };
 }
 
-/** Parses generic indented text EXPLAIN output (ClickHouse, DuckDB, MSSQL SHOWPLAN). */
+const MSSQL_TREE_LINE = /^([ |]*)\|--\s*(.+)$/;
+const MSSQL_OBJECT_START = /\bOBJECT:\(/i;
+const MSSQL_OBJECT_ALIAS = /\s+AS\s+(?:\[((?:[^\]]|\]\])+)\]|([^\s,)]+))$/i;
+const MSSQL_OBJECT_PART = /\[((?:[^\]]|\]\])+)\]|([^.\s]+)/g;
+
+function findClosingParen(text: string, openIndex: number): number {
+  let depth = 0;
+  let inBracket = false;
+  for (let i = openIndex; i < text.length; i++) {
+    const ch = text[i];
+    if (inBracket) {
+      if (ch === "]") {
+        if (text[i + 1] === "]") i++;
+        else inBracket = false;
+      }
+      continue;
+    }
+    if (ch === "[") inBracket = true;
+    else if (ch === "(") depth++;
+    else if (ch === ")") {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function formatMssqlRelation(schema: string | undefined, table: string): string {
+  return schema && schema.toLowerCase() !== "dbo" ? `${schema}.${table}` : table;
+}
+
+function extractMssqlObject(args: string): { relation?: string; alias?: string; index?: string; rest: string } {
+  const match = MSSQL_OBJECT_START.exec(args);
+  if (!match) return { rest: args };
+  const openIndex = match.index + match[0].length - 1;
+  const closeIndex = findClosingParen(args, openIndex);
+  if (closeIndex === -1) return { rest: args };
+
+  const inner = args.slice(openIndex + 1, closeIndex).trim();
+  const aliasMatch = MSSQL_OBJECT_ALIAS.exec(inner);
+  const rawAlias = aliasMatch ? (aliasMatch[1]?.replace(/\]\]/g, "]") ?? aliasMatch[2]) : undefined;
+  const target = aliasMatch ? inner.slice(0, aliasMatch.index).trim() : inner;
+
+  const parts: string[] = [];
+  for (const partMatch of target.matchAll(MSSQL_OBJECT_PART)) {
+    const part = partMatch[1] !== undefined ? partMatch[1].replace(/\]\]/g, "]") : partMatch[2]!;
+    if (part) parts.push(part);
+  }
+
+  let relation: string | undefined;
+  let table: string | undefined;
+  let index: string | undefined;
+  if (parts.length >= 4) {
+    table = parts[parts.length - 2]!;
+    relation = formatMssqlRelation(parts[parts.length - 3], table);
+    index = parts[parts.length - 1];
+  } else if (parts.length === 3) {
+    table = parts[2]!;
+    relation = formatMssqlRelation(parts[1], table);
+  } else if (parts.length === 2) {
+    table = parts[1]!;
+    relation = formatMssqlRelation(parts[0], table);
+  } else if (parts.length === 1) {
+    table = parts[0]!;
+    relation = table;
+  }
+
+  const alias = rawAlias && rawAlias !== table && rawAlias !== relation ? rawAlias : undefined;
+  const before = args.slice(0, match.index).replace(/,\s*$/, "").trim();
+  const after = args.slice(closeIndex + 1).replace(/^\s*,\s*/, "").trim();
+  return { relation, alias, index, rest: [before, after].filter(Boolean).join(", ") };
+}
+
+/** Parses SQL Server `SET SHOWPLAN_TEXT ON` lines into a plan tree with tables, indexes and full-scan warnings. */
+export function parseMssqlExplain(lines: string[]): ExplainPlan {
+  const cleanLines = lines
+    .flatMap((line) => line.split(/\r?\n/))
+    .map((line) => line.replace(/\r$/, ""))
+    .filter((line) => line.trim().length > 0);
+  const treeLines = cleanLines.filter((line) => MSSQL_TREE_LINE.test(line));
+  if (treeLines.length === 0) return parseTextExplain("mssql", cleanLines);
+
+  const warnings: string[] = [];
+  const stack: { indent: number; node: ExplainNode }[] = [];
+  const roots: ExplainNode[] = [];
+
+  for (let i = 0; i < treeLines.length; i++) {
+    const [, prefix = "", rawBody = ""] = MSSQL_TREE_LINE.exec(treeLines[i]!)!;
+    const indent = prefix.length;
+    const body = rawBody.trim();
+    const openParen = body.indexOf("(");
+    const hasArgs = openParen !== -1 && body.endsWith(")");
+    const operation = (hasArgs ? body.slice(0, openParen) : body).trim();
+    const args = hasArgs ? body.slice(openParen + 1, -1).trim() : "";
+
+    const { relation, alias, index, rest } = extractMssqlObject(args);
+    const opLower = operation.toLowerCase();
+    // In SQL Server, a clustered index holds the table's rows, so scanning it without a SEEK reads the whole table.
+    const isFullScan = opLower === "table scan" || (opLower === "clustered index scan" && !/\bSEEK:/i.test(args));
+    const warning = isFullScan ? `Full table scan on ${relation ?? "table"}` : undefined;
+    if (warning) warnings.push(warning);
+
+    const node: ExplainNode = {
+      id: `mssql-${i + 1}`,
+      operation,
+      relation,
+      alias,
+      index,
+      detail: rest || undefined,
+      warning,
+      children: [],
+    };
+    while (stack.length > 0 && stack[stack.length - 1]!.indent >= indent) {
+      stack.pop();
+    }
+    if (stack.length > 0) {
+      stack[stack.length - 1]!.node.children.push(node);
+    } else {
+      roots.push(node);
+    }
+    stack.push({ indent, node });
+  }
+
+  return {
+    dialect: "mssql",
+    analyzed: false,
+    warnings,
+    root: roots,
+    rawText: cleanLines.join("\n"),
+  };
+}
+
+/** Parses generic indented text EXPLAIN output (ClickHouse, DuckDB). */
 export function parseTextExplain(dialect: DbDialect, lines: string[]): ExplainPlan {
   const warnings: string[] = [];
   const cleanLines = lines.map((l) => l.replace(/\r$/, "")).filter((l) => l.trim().length > 0);
