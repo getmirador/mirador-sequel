@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type PointerEvent } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent } from "react";
 import { DIALECT_META, formatSchemaForPrompt, type SchemaInfo, type TableInfo } from "../sequel/model.ts";
 import { keysOfTablesNamed, tableKeyOf } from "./table-keys.ts";
 
@@ -93,7 +93,6 @@ export function ErGraph({
   shownZoom.current = zoom;
   const zoomAnchor = useRef<ZoomAnchor | null>(null);
   const pan = useRef<Pan | null>(null);
-  const clickEndsPan = useRef(false);
 
   const visibleTables = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -243,7 +242,6 @@ export function ErGraph({
 
   const startPan = (event: PointerEvent<HTMLDivElement>) => {
     const box = scrollBox.current;
-    clickEndsPan.current = false;
     if (!box || event.pointerType !== "mouse" || event.button !== 0 || !(event.target as Element).closest("svg")) return;
     pan.current = { startX: event.clientX, startY: event.clientY, left: box.scrollLeft, top: box.scrollTop, moved: false };
   };
@@ -269,15 +267,8 @@ export function ErGraph({
   };
 
   const endPan = () => {
-    clickEndsPan.current = pan.current?.moved ?? false;
     pan.current = null;
     if (scrollBox.current) delete scrollBox.current.dataset.panning;
-  };
-
-  const swallowClickEndingPan = (event: MouseEvent<HTMLDivElement>) => {
-    if (!clickEndsPan.current) return;
-    clickEndsPan.current = false;
-    event.stopPropagation();
   };
 
   const toggleSelect = (key: string) => {
@@ -342,7 +333,6 @@ export function ErGraph({
         onPointerMove={continuePan}
         onPointerUp={endPan}
         onPointerCancel={endPan}
-        onClickCapture={swallowClickEndingPan}
       >
         {layouts.length === 0 ? (
           <div className="empty-card">No tables or views found in this database.</div>
