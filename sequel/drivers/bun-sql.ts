@@ -40,11 +40,31 @@ function normalizeBunSqlUrl(dialect: BunSqlDialect, rawUrl: string): string {
   return rawUrl;
 }
 
+const URL_TLS_MODE_KEYS = new Set(["sslmode", "ssl-mode", "ssl_mode", "ssl", "tls"]);
+
+function namesTlsMode(url: URL): boolean {
+  return [...url.searchParams.keys()].some((key) => URL_TLS_MODE_KEYS.has(key.toLowerCase()));
+}
+
+/**
+ * A MySQL 8 server signs a user in for the first time since it started only over TLS, or by sending
+ * its RSA key over plain TCP, which Bun refuses. So MySQL and MariaDB prefer TLS unless the
+ * connection or its URL names a mode, since Bun's `tls` option overrides the URL's.
+ */
+export function tlsModeFor(dialect: BunSqlDialect, conn: ConnectionSecret): ConnectionSecret["tls"] {
+  if (conn.tls || dialect === "postgres") return conn.tls;
+  if (!conn.url) return "prefer";
+  const url = URL.parse(conn.url);
+  return url && !namesTlsMode(url) ? "prefer" : undefined;
+}
+
 function createSqlClient(dialect: BunSqlDialect, conn: ConnectionSecret): SQL {
+  const tls = tlsModeFor(dialect, conn);
   const common = {
     max: 4,
     idleTimeout: 30,
     connectionTimeout: 10,
+    ...(tls ? { tls } : {}),
   };
 
   if (conn.url) {
@@ -52,7 +72,6 @@ function createSqlClient(dialect: BunSqlDialect, conn: ConnectionSecret): SQL {
     return new SQL({
       url: normalized,
       ...common,
-      ...(conn.tls ? { tls: conn.tls === "disable" ? false : conn.tls === "require" } : {}),
     });
   }
 
@@ -64,7 +83,6 @@ function createSqlClient(dialect: BunSqlDialect, conn: ConnectionSecret): SQL {
     username: conn.username,
     password: conn.password,
     ...common,
-    ...(conn.tls === "require" ? { tls: true } : {}),
   });
 }
 

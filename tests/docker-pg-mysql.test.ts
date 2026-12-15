@@ -28,6 +28,11 @@ async function untilNoSessions(sessions: () => Promise<number>): Promise<void> {
   }, 5_000);
 }
 
+async function sessionCipherOf(adapter: BunSqlAdapter, conn: ConnectionSecret): Promise<string> {
+  const { rows } = await adapter.runReadOnlyQuery(conn, "SHOW SESSION STATUS LIKE 'Ssl_cipher'");
+  return String(rows[0]?.Value ?? "");
+}
+
 async function runDocker(args: string[]): Promise<string> {
   const proc = Bun.spawn(["docker", ...args], { stdin: "ignore", stdout: "pipe", stderr: "pipe" });
   const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
@@ -221,4 +226,86 @@ describe.skipIf(!RUN_MYSQL)("Sequel live Docker MySQL integration", () => {
     },
     30_000,
   );
+
+  test(
+    "MySQL: releasing a connection ends its sessions on the server",
+    async () => {
+      const watcher: ConnectionSecret = { ...myConn, id: "docker-my-watcher", url: `mysql://root:rootpw@127.0.0.1:${myPort}/sequeldb` };
+      const sessionsOfSequel = async () => {
+        const { rows } = await myAdapter.runReadOnlyQuery(watcher, "SELECT COUNT(*) AS sessions FROM information_schema.PROCESSLIST WHERE USER = 'sequel'");
+        return Number(rows[0]?.sessions);
+      };
+      await myAdapter.runReadOnlyQuery(myConn, "SELECT 1");
+      expect(await sessionsOfSequel()).toBeGreaterThan(0);
+
+      await myAdapter.release(myConn);
+
+      await untilNoSessions(sessionsOfSequel);
+    },
+    30_000,
+  );
+
+  test("MySQL: a connection with no TLS setting, as a URL or as host and port fields, signs in over TLS when the server offers it", async () => {
+    const fields: ConnectionSecret = {
+      id: "docker-my-fields",
+      name: "Docker MySQL fields",
+      dialect: "mysql",
+      source: "manual",
+      host: "127.0.0.1",
+      port: myPort,
+      database: "sequeldb",
+      username: "sequel",
+      password: "sequelpw",
+    };
+    expect(await sessionCipherOf(myAdapter, myConn)).not.toBe("");
+    expect(await sessionCipherOf(myAdapter, fields)).not.toBe("");
+  });
+});
+
+describe.skipIf(!RUN_MYSQL)("Sequel live Docker MariaDB without TLS", () => {
+  const mariaName = `sequel-test-maria-${Date.now()}`;
+  const mariaPort = 23307;
+  const mariaAdapter = new BunSqlAdapter("mariadb");
+  const mariaImage = process.env.SEQUEL_MARIADB_IMAGE || "mariadb:10.11";
+
+  const mariaConn: ConnectionSecret = {
+    id: "docker-maria",
+    name: "Docker MariaDB",
+    dialect: "mariadb",
+    source: "manual",
+    url: `mariadb://sequel:sequelpw@127.0.0.1:${mariaPort}/sequeldb`,
+  };
+
+  beforeAll(async () => {
+    await runDocker([
+      "run",
+      "-d",
+      "--rm",
+      "--name",
+      mariaName,
+      "-e",
+      "MARIADB_ROOT_PASSWORD=rootpw",
+      "-e",
+      "MARIADB_USER=sequel",
+      "-e",
+      "MARIADB_PASSWORD=sequelpw",
+      "-e",
+      "MARIADB_DATABASE=sequeldb",
+      "-p",
+      `127.0.0.1:${mariaPort}:3306`,
+      mariaImage,
+    ]);
+    await waitUntilReady(() => mariaAdapter.testConnection(mariaConn), 90_000);
+  }, 120_000);
+
+  afterAll(async () => {
+    await mariaAdapter.close();
+    await runDocker(["rm", "-f", mariaName]).catch(() => {});
+  });
+
+  test("MariaDB: a server without TLS still signs Sequel in, over plain TCP", async () => {
+    const { rows } = await mariaAdapter.runReadOnlyQuery(mariaConn, "SHOW VARIABLES LIKE 'have_ssl'");
+    expect(rows[0]?.Value).toBe("DISABLED");
+    expect(await sessionCipherOf(mariaAdapter, mariaConn)).toBe("");
+  });
 });
