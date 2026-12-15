@@ -371,16 +371,26 @@ export class SequelController {
     }
   }
 
-  removeManualConnection(workspaceId: string, storage: CanvasPluginStorage, connectionId: string) {
+  async removeManualConnection(workspaceId: string, storage: CanvasPluginStorage, connectionId: string): Promise<void> {
     const secrets = this.readSecrets(storage);
+    const removed = secrets.manualConnections.find((c) => c.id === connectionId);
     secrets.manualConnections = secrets.manualConnections.filter((c) => c.id !== connectionId);
     this.writeSecrets(storage, secrets);
-    this.schemaCache.delete(`${workspaceId}:${connectionId}`);
+    this.forgetConnection(workspaceId, connectionId);
     const meta = this.readMeta(storage);
     if (meta.activeConnectionId === connectionId) meta.activeConnectionId = null;
     this.writeMeta(storage, meta);
     const { [connectionId]: _, ...otherDrafts } = this.readDrafts(storage);
     storage.set(DRAFTS_KEY, otherDrafts);
+    if (removed) await this.registry.get(removed.dialect).release?.(removed);
+  }
+
+  private forgetConnection(workspaceId: string, connectionId: string) {
+    const key = `${workspaceId}:${connectionId}`;
+    this.schemaCache.delete(key);
+    this.lastQueries.delete(key);
+    this.lastExplains.delete(key);
+    this.connErrors.delete(key);
   }
 
   async testConnection(

@@ -8,7 +8,12 @@ import host from "../host.ts";
 import { SequelController } from "../sequel/controller.ts";
 import type { AdapterRegistry } from "../sequel/drivers/index.ts";
 import type { SavedConnection, SequelTabState } from "../sequel/model.ts";
-import { openWorkspaceTab } from "./fakes.ts";
+import { memoryStorage, openWorkspaceTab } from "./fakes.ts";
+
+function postgresPoolsOf(controller: SequelController): Map<string, unknown> {
+  const registry = (controller as unknown as { registry: AdapterRegistry }).registry;
+  return (registry.get("postgres") as unknown as { pools: Map<string, unknown> }).pools;
+}
 
 describe("adding a database in the Sequel tab", () => {
   let dir: string;
@@ -133,10 +138,22 @@ describe("adding a database in the Sequel tab", () => {
 
   test("testing an unsaved server leaves no connection pool open", async () => {
     const controller = new SequelController();
-    const registry = (controller as unknown as { registry: AdapterRegistry }).registry;
-    const postgresPools = (registry.get("postgres") as unknown as { pools: Map<string, unknown> }).pools;
+    const postgresPools = postgresPoolsOf(controller);
 
     await controller.testUnsavedConnection(dir, { dialect: "postgres", host: "127.0.0.1", port: 1 }).catch(() => {});
+
+    expect(postgresPools.size).toBe(0);
+  });
+
+  test("removing a saved server closes the connection pool it kept open", async () => {
+    const controller = new SequelController();
+    const postgresPools = postgresPoolsOf(controller);
+    const storage = memoryStorage();
+    const { connection } = controller.addManualConnection("ws-remove", dir, storage, { dialect: "postgres", host: "127.0.0.1", port: 1 });
+    await controller.testConnection("ws-remove", dir, storage, connection.id).catch(() => {});
+    expect(postgresPools.size).toBe(1);
+
+    await controller.removeManualConnection("ws-remove", storage, connection.id);
 
     expect(postgresPools.size).toBe(0);
   });

@@ -459,7 +459,7 @@ const host: CanvasHost<SequelCanvasItemData> = {
         case "test-new-connection":
           return controller.testUnsavedConnection(wsFolder, connectionInputOf(action));
         case "remove-connection": {
-          controller.removeManualConnection(wsId, context.storage, String(action.connectionId ?? ""));
+          await controller.removeManualConnection(wsId, context.storage, String(action.connectionId ?? ""));
           context.changed();
           return { ok: true };
         }
