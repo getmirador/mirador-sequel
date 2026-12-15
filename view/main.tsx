@@ -20,6 +20,7 @@ import { DataGrid } from "./DataGrid.tsx";
 import { ErGraph } from "./ErGraph.tsx";
 import { ExplainTree } from "./ExplainTree.tsx";
 import { ProposalCard } from "./ProposalCard.tsx";
+import { RejectAllOpen } from "./RejectAllOpen.tsx";
 import { SqlCaption } from "./SqlCaption.tsx";
 import type { SqlEditorHandle } from "./SqlEditor.tsx";
 import { tableKeyOf } from "./table-keys.ts";
@@ -178,7 +179,7 @@ function WorkspaceTabApp() {
   if (!state) return <div className="loading-state">Loading Sequel…</div>;
 
   const isBusy = busy || state.loading;
-  const openProposals = state.proposals.filter(proposalIsOpen).length;
+  const openProposals = state.proposals.filter(proposalIsOpen);
   const sharedNames = namesUsedTwice(state.connections.map((c) => c.name));
   const connectionHistory = state.history.filter((entry) => entry.connectionId === activeConn?.id);
   const filteredTables = (state.schema?.tables ?? []).filter((t) => {
@@ -295,7 +296,7 @@ function WorkspaceTabApp() {
               Explain
             </WorkbenchTabButton>
             <WorkbenchTabButton tab="proposals" activeTab={activeTab} onSelect={setActiveTab}>
-              Proposals{openProposals > 0 ? ` (${openProposals})` : state.proposals.length > 0 ? ` (${state.proposals.length})` : ""}
+              Proposals{openProposals.length > 0 ? ` (${openProposals.length})` : state.proposals.length > 0 ? ` (${state.proposals.length})` : ""}
             </WorkbenchTabButton>
           </div>
           {activeConn && (
@@ -579,23 +580,37 @@ function WorkspaceTabApp() {
                       No mutation proposals yet. Ask your agent to propose a data/schema change (via <code>db_propose</code>) or click <strong>Dry-run write</strong> in the Query tab.
                     </div>
                   ) : (
-                    state.proposals.map((prop) => (
-                      <ProposalCard
-                        key={prop.id}
-                        proposal={prop}
-                        busy={isBusy}
-                        onApply={async (id) => {
-                          await runAction<{ proposal: MutationProposal }>({ type: "apply-proposal", proposalId: id }, ({ proposal }) =>
-                            setInfoNotice(resolvedNotice(proposal)),
-                          );
-                        }}
-                        onReject={async (id, note) => {
-                          await runAction<{ proposal: MutationProposal }>({ type: "reject-proposal", proposalId: id, note }, ({ proposal }) =>
-                            setInfoNotice(resolvedNotice(proposal)),
-                          );
-                        }}
-                      />
-                    ))
+                    <>
+                      {openProposals.length >= 2 && (
+                        <RejectAllOpen
+                          count={openProposals.length}
+                          busy={isBusy}
+                          onConfirm={() =>
+                            void runAction<{ rejected: MutationProposal[] }>(
+                              { type: "reject-open-proposals", proposalIds: openProposals.map((prop) => prop.id) },
+                              ({ rejected }) => setInfoNotice(bulkRejectedNotice(rejected)),
+                            )
+                          }
+                        />
+                      )}
+                      {state.proposals.map((prop) => (
+                        <ProposalCard
+                          key={prop.id}
+                          proposal={prop}
+                          busy={isBusy}
+                          onApply={async (id) => {
+                            await runAction<{ proposal: MutationProposal }>({ type: "apply-proposal", proposalId: id }, ({ proposal }) =>
+                              setInfoNotice(resolvedNotice(proposal)),
+                            );
+                          }}
+                          onReject={async (id, note) => {
+                            await runAction<{ proposal: MutationProposal }>({ type: "reject-proposal", proposalId: id, note }, ({ proposal }) =>
+                              setInfoNotice(resolvedNotice(proposal)),
+                            );
+                          }}
+                        />
+                      ))}
+                    </>
                   )}
                 </div>
               ) : null}
@@ -652,6 +667,15 @@ function resolvedNotice(proposal: MutationProposal): string {
   const what = (proposal.reason || oneLine(proposal.sql)).replace(/[.;\s]+$/, "");
   const outcome = `${OUTCOME_WORDS[proposal.status]}: ${what}`;
   return proposal.proposedIn ? `${outcome}. The agent that proposed it hears of it once its card shows again.` : outcome;
+}
+
+function bulkRejectedNotice(rejected: MutationProposal[]): string {
+  if (rejected.length === 0) return "No open proposals left to reject.";
+  if (rejected.length === 1) return resolvedNotice(rejected[0]!);
+  const outcome = `Rejected ${rejected.length} proposals.`;
+  return rejected.some((proposal) => proposal.proposedIn)
+    ? `${outcome} Any agent that proposed one hears of it once its card shows again.`
+    : outcome;
 }
 
 function CanvasItemApp() {

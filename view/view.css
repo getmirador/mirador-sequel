@@ -779,6 +779,15 @@ button {
   flex-direction: column;
   gap: 12px;
 }
+.reject-all-open {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+  font-size: 12px;
+}
 .proposal-card {
   border: 1px solid var(--mirador-border, light-dark(#d5dbe6, #2d3342));
   border-radius: 8px;

@@ -29,20 +29,25 @@ describe("the proposals Sequel keeps", () => {
   const notesWorkspace = (workspaceId: string) => {
     const folder = join(dir, workspaceId);
     mkdirSync(folder);
-    const db = new Database(join(folder, "notes.sqlite"));
-    db.exec("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL)");
-    db.close();
+    const dbPath = join(folder, "notes.sqlite");
+    const onLiveFile = (sql: string) => {
+      const db = new Database(dbPath);
+      db.exec(sql);
+      db.close();
+    };
+    onLiveFile("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL)");
     const workspace = { id: workspaceId, name: "Notes", folder };
     const tab = openWorkspaceTab(workspace);
-    const { ctx, published } = fakeConversation(memoryStorage(), workspace, "conv-agent");
+    const { ctx, published, prompts } = fakeConversation(memoryStorage(), workspace, "conv-agent");
     const propose = async (body: string): Promise<number> => {
       await host.tools.db_propose!.run({ sql: `INSERT INTO notes (body) VALUES ('${body}')`, reason: `Add ${body}` }, ctx);
       return published.length - 1;
     };
     const cardAction = (card: number, action: Record<string, unknown>) => host.action!(published[card]!, action, ctx);
+    const tabAction = (action: Record<string, unknown>) => host.workspaceTab!.action!(action, tab);
     const proposalOnCard = (card: number) => proposalOf(published[card]!.data);
     const stored = async () => ((await host.workspaceTab!.state(tab)) as SequelTabState).proposals;
-    return { propose, cardAction, proposalOnCard, stored };
+    return { propose, cardAction, tabAction, proposalOnCard, stored, prompts, onLiveFile };
   };
 
   test("an open proposal outlasts any number of newer resolved ones, of which the 25 resolved last stay", async () => {
@@ -67,5 +72,72 @@ describe("the proposals Sequel keeps", () => {
     await cardAction(cards[0]!, { type: "apply-proposal" });
     expect(proposalOnCard(cards[0]!).status).toBe("applied");
     expect(await stored()).toHaveLength(30);
+  });
+
+  test("rejecting open proposals in bulk drops storage back to the 25 kept resolved ones and leaves newer arrivals open", async () => {
+    const { propose, cardAction, tabAction, proposalOnCard, stored, prompts } = notesWorkspace("ws-bulk-reject-cap");
+    const seenCards = [];
+    for (const n of numbered(30)) seenCards.push(await propose(`open ${n}`));
+    const seenIds = seenCards.map((card) => proposalOnCard(card).id);
+    const arrivedLater = await propose("arrived later");
+
+    const { rejected } = (await tabAction({ type: "reject-open-proposals", proposalIds: seenIds })) as { rejected: MutationProposal[] };
+    expect(rejected).toHaveLength(30);
+    expect(rejected.every((proposal) => proposal.status === "rejected")).toBe(true);
+
+    const kept = await stored();
+    expect(kept.map((proposal) => proposal.reason)).toEqual([
+      "Add arrived later",
+      ...numbered(30).slice(-25).reverse().map((n) => `Add open ${n}`),
+    ]);
+    expect(kept[0]!.status).toBe("pending");
+    expect(kept.slice(1).every((proposal) => proposal.status === "rejected")).toBe(true);
+
+    const newestRejected = seenCards.at(-1)!;
+    await cardAction(newestRejected, { type: "sync-proposal" });
+    expect(proposalOnCard(newestRejected).status).toBe("rejected");
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]).toContain("Rejected SQL proposal");
+    await cardAction(newestRejected, { type: "sync-proposal" });
+    expect(prompts).toHaveLength(1);
+    expect(proposalOnCard(arrivedLater).status).toBe("pending");
+  });
+
+  test("bulk rejection clears pending and failed proposals, leaving resolved and applying ones alone", async () => {
+    const { propose, cardAction, tabAction, proposalOnCard, stored, prompts, onLiveFile } = notesWorkspace("ws-bulk-reject-mix");
+    const applied = await propose("applied");
+    const alreadyRejected = await propose("already rejected");
+    const failed = await propose("failed");
+    const pending = await propose("pending");
+    const applying = await propose("applying");
+
+    await cardAction(applied, { type: "apply-proposal" });
+    await cardAction(alreadyRejected, { type: "reject-proposal", note: "Already declined" });
+    onLiveFile("DROP TABLE notes");
+    await cardAction(failed, { type: "apply-proposal" });
+    onLiveFile("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL)");
+    const promptsBeforeBulk = prompts.length;
+
+    const allIds = [applied, alreadyRejected, failed, pending, applying].map((card) => proposalOnCard(card).id);
+    const applyingDone = tabAction({ type: "apply-proposal", proposalId: proposalOnCard(applying).id });
+    const { rejected } = (await tabAction({ type: "reject-open-proposals", proposalIds: allIds })) as { rejected: MutationProposal[] };
+    await applyingDone;
+
+    expect(rejected.map((proposal) => proposal.reason).sort()).toEqual(["Add failed", "Add pending"]);
+
+    const byReason = new Map((await stored()).map((proposal) => [proposal.reason, proposal]));
+    expect(byReason.get("Add applied")?.status).toBe("applied");
+    expect(byReason.get("Add already rejected")?.status).toBe("rejected");
+    expect(byReason.get("Add already rejected")?.rejectNote).toBe("Already declined");
+    expect(byReason.get("Add applying")?.status).toBe("applied");
+    expect(byReason.get("Add pending")?.status).toBe("rejected");
+    expect(byReason.get("Add failed")?.status).toBe("rejected");
+    expect(byReason.get("Add failed")?.applyError).toBeUndefined();
+
+    await cardAction(failed, { type: "sync-proposal" });
+    expect(proposalOnCard(failed).status).toBe("rejected");
+    expect(proposalOnCard(failed).applyError).toBeUndefined();
+    expect(prompts).toHaveLength(promptsBeforeBulk + 1);
+    expect(prompts.at(-1)).toContain("Rejected SQL proposal");
   });
 });

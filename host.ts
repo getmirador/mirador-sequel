@@ -528,6 +528,11 @@ const host: CanvasHost<SequelCanvasItemData> = {
           context.changed();
           return { proposal };
         }
+        case "reject-open-proposals": {
+          const rejected = controller.rejectOpenProposals(context.storage, asStringArray(action.proposalIds) ?? []);
+          context.changed();
+          return { rejected };
+        }
         case "save-draft": {
           controller.saveDraft(context.storage, String(action.connectionId ?? ""), String(action.sql ?? ""));
           return { ok: true };

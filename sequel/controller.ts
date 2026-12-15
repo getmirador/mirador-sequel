@@ -146,14 +146,21 @@ function sameSignIn(a: ConnectionSecret, b: ConnectionSecret): boolean {
 }
 
 /** The proposal with a new outcome; its agent hears again only when the outcome is a different one. */
-function resolved(proposal: MutationProposal, outcome: Pick<MutationProposal, "status"> & Partial<MutationProposal>): MutationProposal {
+function resolved(
+  proposal: MutationProposal,
+  outcome: Pick<MutationProposal, "status"> & Partial<MutationProposal>,
+  at = Date.now(),
+): MutationProposal {
   return {
     ...proposal,
     ...outcome,
-    resolvedAt: Date.now(),
+    resolvedAt: at,
     agentToldOutcome: outcome.status === proposal.status ? proposal.agentToldOutcome : false,
   };
 }
+
+const asRejected = (proposal: MutationProposal, note?: string, at = Date.now()) =>
+  resolved(proposal, { status: "rejected", applyError: undefined, rejectNote: note?.trim() || undefined }, at);
 
 /** Every proposal the user can still act on, and the ones resolved most recently, whose cards and agents may still need to learn the outcome; in stored order. */
 function keptProposals(proposals: MutationProposal[]): MutationProposal[] {
@@ -649,9 +656,22 @@ export class SequelController {
     if (!existing) throw new Error(`Proposal "${proposalId}" not found.`);
     if (this.applyingProposals.has(proposalId)) throw new Error(`Proposal "${proposalId}" is being applied.`);
     if (!proposalIsOpen(existing)) return existing;
-    const updated = resolved(existing, { status: "rejected", applyError: undefined, rejectNote: note?.trim() || undefined });
+    const updated = asRejected(existing, note);
     this.replaceProposal(storage, updated);
     return updated;
+  }
+
+  /** Rejects those of the given proposals still open and not being applied, in one write, since each carries its row diffs. */
+  rejectOpenProposals(storage: CanvasPluginStorage, proposalIds: string[]): MutationProposal[] {
+    const asked = new Set(proposalIds);
+    const meta = this.readMeta(storage);
+    const rejectable = (proposal: MutationProposal) => asked.has(proposal.id) && proposalIsOpen(proposal) && !this.applyingProposals.has(proposal.id);
+    const now = Date.now();
+    const rejectedById = new Map(meta.proposals.filter(rejectable).map((proposal) => [proposal.id, asRejected(proposal, undefined, now)] as const));
+    if (rejectedById.size === 0) return [];
+    meta.proposals = meta.proposals.map((proposal) => rejectedById.get(proposal.id) ?? proposal);
+    this.writeMeta(storage, meta);
+    return [...rejectedById.values()];
   }
 
   /**

@@ -61,6 +61,51 @@ describe("a proposal card", () => {
     await tab.close();
   });
 
+  test("Reject all open waits for two open proposals, confirms in place, cancels on Escape or Cancel, and clears pending and failed ones together", async () => {
+    const tab = await ui.openTab();
+    await tab.getByRole("tab", { name: "Proposals (1)", exact: true }).click();
+    await tab.locator(".proposal-card").first().waitFor();
+    expect(await tab.getByRole("button", { name: /^Reject all open/ }).count()).toBe(0);
+
+    const { published } = await ui.harness.callTool("db_propose", {
+      connection: "shop.sqlite",
+      sql: "UPDATE products SET stock = stock + 1 WHERE id = 2",
+      reason: "Bump product 2",
+    });
+    const offer = tab.getByRole("button", { name: "Reject all open (2)", exact: true });
+    await offer.waitFor();
+
+    await offer.click();
+    await tab.getByText("Reject all 2 open proposals?").waitFor();
+    await tab.keyboard.press("Escape");
+    await offer.waitFor();
+    expect(await offer.evaluate((button) => button === document.activeElement)).toBe(true);
+
+    await offer.click();
+    await tab.getByRole("button", { name: "Cancel", exact: true }).click();
+    await offer.waitFor();
+    expect(await offer.evaluate((button) => button === document.activeElement)).toBe(true);
+    await tab.getByRole("tab", { name: "Proposals (2)", exact: true }).waitFor();
+
+    const promptsBefore = ui.harness.prompts.length;
+    await offer.click();
+    await tab.getByRole("button", { name: "Reject all", exact: true }).click();
+    await tab.getByText("Rejected 2 proposals. Any agent that proposed one hears of it once its card shows again.").waitFor();
+    expect(await tab.getByRole("button", { name: /^Reject all open/ }).count()).toBe(0);
+    expect(await tab.getByRole("button", { name: /Apply to database|Try again/ }).count()).toBe(0);
+    await tab.getByRole("tab", { name: "Proposals (4)", exact: true }).waitFor();
+    expect(await tab.locator(".proposal-card.status-applied").count()).toBe(1);
+    expect(await tab.locator(".proposal-card.status-rejected").count()).toBe(3);
+
+    const card = await ui.openCard(published[0]!, { width: 900, height: 600 });
+    await card.getByText("Rejected", { exact: true }).waitFor();
+    expect(await card.getByRole("button", { name: "Apply to database" }).count()).toBe(0);
+    expect(ui.harness.prompts).toHaveLength(promptsBefore + 1);
+    expect(ui.harness.prompts.at(-1)).toContain("Rejected SQL proposal");
+    await card.close();
+    await tab.close();
+  });
+
   test("leaves no errors in the page", () => {
     expect(ui.pageErrors).toEqual([]);
   });
