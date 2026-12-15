@@ -5,6 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { WorkspaceTabContext } from "../mirador/api.ts";
 import host from "../host.ts";
+import { SequelController } from "../sequel/controller.ts";
+import type { AdapterRegistry } from "../sequel/drivers/index.ts";
 import type { ExplainPlan, SequelTabState } from "../sequel/model.ts";
 import { fakeConversation, memoryStorage, openWorkspaceTab } from "./fakes.ts";
 
@@ -69,6 +71,33 @@ describe("what the Sequel tab shows for each connection", () => {
       ["SELECT body FROM notes", true],
       ["SELECT id FROM notes", false],
     ]);
+  });
+
+  test("the tab shows a run going until the last of overlapping runs on its connection ends", async () => {
+    const controller = new SequelController();
+    const sqlite = (controller as unknown as { registry: AdapterRegistry }).registry.get("sqlite");
+    const runForReal = sqlite.runReadOnlyQuery.bind(sqlite);
+    const held: Array<() => void> = [];
+    sqlite.runReadOnlyQuery = async (conn, sql, options) => {
+      await new Promise<void>((release) => held.push(release));
+      return runForReal(conn, sql, options);
+    };
+    const storage = memoryStorage();
+    const alpha = controller.listConnections("ws-overlap", dir, storage).find((connection) => connection.name === "alpha.sqlite")!.id;
+    controller.setActiveConnection(storage, alpha);
+    const shownAsRunning = () => controller.tabState("ws-overlap", "Notes", dir, storage).loading;
+    const runInTab = (sql: string) => controller.runQuery("ws-overlap", dir, storage, { connectionId: alpha, sql, inTab: true });
+
+    const first = runInTab("SELECT 1");
+    const second = runInTab("SELECT 2");
+    expect(held).toHaveLength(2);
+    held[1]!();
+    await second;
+    expect(shownAsRunning()).toBe(true);
+
+    held[0]!();
+    await first;
+    expect(shownAsRunning()).toBe(false);
   });
 
   test("the editor's draft is kept per connection", async () => {

@@ -181,7 +181,8 @@ export class SequelController {
   private readonly lastQueries = new Map<string, { sql: string; connectionId: string; result: QueryResult }>();
   private readonly lastExplains = new Map<string, { sql: string; connectionId: string; plan: ExplainPlan }>();
   private readonly connErrors = new Map<string, string | null>();
-  private readonly runningInTab = new Set<string>();
+  /** How many runs the tab started are still going, per tab key; overlapping runs on one connection each count. */
+  private readonly runningInTab = new Map<string, number>();
   private readonly applyingProposals = new Set<string>();
 
   async close(): Promise<void> {
@@ -320,11 +321,14 @@ export class SequelController {
   }
 
   private startTabRun(tabKey: string | null) {
-    if (tabKey) this.runningInTab.add(tabKey);
+    if (tabKey) this.runningInTab.set(tabKey, (this.runningInTab.get(tabKey) ?? 0) + 1);
   }
 
   private endTabRun(tabKey: string | null) {
-    if (tabKey) this.runningInTab.delete(tabKey);
+    if (!tabKey) return;
+    const stillRunning = (this.runningInTab.get(tabKey) ?? 1) - 1;
+    if (stillRunning > 0) this.runningInTab.set(tabKey, stillRunning);
+    else this.runningInTab.delete(tabKey);
   }
 
   setActiveConnection(storage: CanvasPluginStorage, connectionId: string) {
