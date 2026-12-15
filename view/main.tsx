@@ -68,10 +68,8 @@ function WorkspaceTabApp() {
   const loadSchemaShowingErrorsInSidebar = (connectionId: string, forceRefresh = false) =>
     sendAction({ type: "load-schema", connectionId, forceRefresh }).catch(() => {});
 
-  // Auto-load schema when switching to a connection with no cached schema
   useEffect(() => {
-    if (!activeConn || state?.schema || busy) return;
-    loadSchemaShowingErrorsInSidebar(activeConn.id);
+    if (activeConn) loadSchemaShowingErrorsInSidebar(activeConn.id);
   }, [activeConn?.id]);
 
   const runAction = useCallback(async <T,>(action: Record<string, unknown>, onSuccess?: (res: T) => void) => {
@@ -196,12 +194,7 @@ function WorkspaceTabApp() {
             <select
               className="conn-select"
               value={activeConn?.id ?? ""}
-              onChange={(e) => {
-                const nextId = e.target.value;
-                void runAction({ type: "select-connection", connectionId: nextId }).then(() =>
-                  loadSchemaShowingErrorsInSidebar(nextId),
-                );
-              }}
+              onChange={(e) => void runAction({ type: "select-connection", connectionId: e.target.value })}
               aria-label="Active database connection"
             >
               {groupedByDialect(state.connections).map(([dialect, connections]) => (

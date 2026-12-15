@@ -59,6 +59,18 @@ export async function chooseConnection(page: Page, label: RegExp, tableInIt: str
   await page.getByLabel(`Select ${tableInIt}`, { exact: true }).waitFor({ state: "attached" });
 }
 
+/** Saves the PostgreSQL database shop on 127.0.0.1:1, where nothing listens, as user app with `password`, through Add database. */
+export async function saveUnreachableServer(page: Page, password: string) {
+  await page.getByRole("button", { name: "Add database" }).click();
+  const form = page.locator(".add-conn-panel");
+  await form.getByLabel("Database type").selectOption("postgres");
+  await form.getByRole("radio", { name: "Host and port" }).click();
+  for (const [label, value] of [["Host", "127.0.0.1"], ["Port", "1"], ["Database", "shop"], ["User", "app"], ["Password", password]]) {
+    await form.getByLabel(label!, { exact: true }).fill(value!);
+  }
+  await form.getByRole("button", { name: "Save" }).click();
+}
+
 /** Polls a condition on the test's side, such as what the harness recorded, until it holds. */
 export async function waitUntil(condition: () => boolean, what: string, timeoutMs = 5000) {
   const deadline = Date.now() + timeoutMs;
