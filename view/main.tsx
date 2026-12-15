@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import type { PluginItem } from "../mirador/api.ts";
 import {
   DIALECT_META,
+  proposalIsOpen,
   qualifiedTableName,
   type ConnectionPublic,
   type DbDialect,
@@ -166,7 +167,7 @@ function WorkspaceTabApp() {
   if (!state) return <div className="loading-state">Loading Sequel…</div>;
 
   const isBusy = busy || state.loading;
-  const pendingProposals = state.proposals.filter((p) => p.status === "pending").length;
+  const openProposals = state.proposals.filter(proposalIsOpen).length;
   const sharedNames = namesUsedTwice(state.connections.map((c) => c.name));
   const connectionHistory = state.history.filter((entry) => entry.connectionId === activeConn?.id);
   const filteredTables = (state.schema?.tables ?? []).filter((t) => {
@@ -288,7 +289,7 @@ function WorkspaceTabApp() {
               Explain
             </WorkbenchTabButton>
             <WorkbenchTabButton tab="proposals" activeTab={activeTab} onSelect={setActiveTab}>
-              Proposals{pendingProposals > 0 ? ` (${pendingProposals})` : state.proposals.length > 0 ? ` (${state.proposals.length})` : ""}
+              Proposals{openProposals > 0 ? ` (${openProposals})` : state.proposals.length > 0 ? ` (${state.proposals.length})` : ""}
             </WorkbenchTabButton>
           </div>
           {activeConn && (

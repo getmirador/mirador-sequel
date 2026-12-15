@@ -6,6 +6,7 @@ import { AdapterRegistry } from "./drivers/index.ts";
 import {
   DIALECT_META,
   inferDialectFromTarget,
+  proposalIsOpen,
   toPublicConnection,
   type ConnectionPublic,
   type ConnectionSecret,
@@ -137,6 +138,19 @@ function sameDatabase(a: ConnectionSecret, b: ConnectionSecret): boolean {
   if (a.url || b.url) return a.url === b.url && a.authToken === b.authToken;
   return a.host === b.host && a.port === b.port && a.database === b.database && a.username === b.username && a.password === b.password;
 }
+
+/** The proposal with a new outcome; its agent hears again only when the outcome is a different one. */
+function resolved(proposal: MutationProposal, outcome: Pick<MutationProposal, "status"> & Partial<MutationProposal>): MutationProposal {
+  return {
+    ...proposal,
+    ...outcome,
+    resolvedAt: Date.now(),
+    agentToldOutcome: outcome.status === proposal.status ? proposal.agentToldOutcome : false,
+  };
+}
+
+/** An Apply whose SQL ran and failed, with the failure stored on its proposal; any other error left the proposal as it was. */
+export class RecordedApplyFailure extends Error {}
 
 function uniqueId(prefix: string): string {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -553,7 +567,7 @@ export class SequelController {
     proposalId: string,
     { inTab }: { inTab?: boolean } = {},
   ): Promise<{ proposal: MutationProposal; message: string }> {
-    const existing = this.pendingProposal(storage, proposalId);
+    const existing = this.openProposal(storage, proposalId);
     const conn = this.resolveConnection(workspaceId, workspaceFolder, storage, existing.connectionId);
     if (conn.readOnly) {
       throw new Error(`Connection "${conn.name}" is locked as read-only.`);
@@ -564,26 +578,15 @@ export class SequelController {
     this.startTabRun(tabKey);
     try {
       const applied = await this.registry.get(conn.dialect).applyMutation(conn, existing.sql);
-      const updated: MutationProposal = {
-        ...existing,
-        status: "applied",
-        resolvedAt: Date.now(),
-        applyError: undefined,
-        applyMessage: applied.message,
-      };
+      const updated = resolved(existing, { status: "applied", applyError: undefined, applyMessage: applied.message });
       this.replaceProposal(storage, updated);
       this.schemaCache.delete(`${workspaceId}:${conn.id}`);
       return { proposal: updated, message: applied.message };
     } catch (err) {
       const msg = describeError(err, conn);
-      const failed: MutationProposal = {
-        ...existing,
-        status: "failed",
-        resolvedAt: Date.now(),
-        applyError: msg,
-      };
+      const failed = resolved(existing, { status: "failed", applyError: msg });
       this.replaceProposal(storage, failed);
-      throw new Error(msg);
+      throw new RecordedApplyFailure(msg);
     } finally {
       this.applyingProposals.delete(proposalId);
       this.endTabRun(tabKey);
@@ -594,13 +597,8 @@ export class SequelController {
     const existing = this.getProposal(storage, proposalId);
     if (!existing) throw new Error(`Proposal "${proposalId}" not found.`);
     if (this.applyingProposals.has(proposalId)) throw new Error(`Proposal "${proposalId}" is being applied.`);
-    if (existing.status !== "pending") return existing;
-    const updated: MutationProposal = {
-      ...existing,
-      status: "rejected",
-      resolvedAt: Date.now(),
-      rejectNote: note?.trim() || undefined,
-    };
+    if (!proposalIsOpen(existing)) return existing;
+    const updated = resolved(existing, { status: "rejected", applyError: undefined, rejectNote: note?.trim() || undefined });
     this.replaceProposal(storage, updated);
     return updated;
   }
@@ -624,10 +622,10 @@ export class SequelController {
     return told;
   }
 
-  private pendingProposal(storage: CanvasPluginStorage, proposalId: string): MutationProposal {
+  private openProposal(storage: CanvasPluginStorage, proposalId: string): MutationProposal {
     const existing = this.getProposal(storage, proposalId);
     if (!existing) throw new Error(`Proposal "${proposalId}" not found.`);
-    if (existing.status !== "pending") throw new Error(`Proposal "${proposalId}" is already ${existing.status}.`);
+    if (!proposalIsOpen(existing)) throw new Error(`Proposal "${proposalId}" is already ${existing.status}.`);
     if (this.applyingProposals.has(proposalId)) throw new Error(`Proposal "${proposalId}" is already being applied.`);
     return existing;
   }

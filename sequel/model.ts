@@ -235,6 +235,11 @@ export interface RowDiffEntry {
 
 export type DryRunMode = "transaction-rollback" | "temp-copy" | "preview-only";
 
+/** Pending, or failed and so worth another try: Apply and Reject still act on it. */
+export function proposalIsOpen(proposal: Pick<MutationProposal, "status">): boolean {
+  return proposal.status === "pending" || proposal.status === "failed";
+}
+
 export interface MutationProposal {
   id: string;
   connectionId: string;

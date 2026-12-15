@@ -7,6 +7,7 @@ import type {
   WorkspaceTabContext,
 } from "./mirador/api.ts";
 import {
+  RecordedApplyFailure,
   SequelController,
   type AddConnectionInput,
   summarizeExplainForAgent,
@@ -18,6 +19,7 @@ import {
 import {
   DIALECT_META,
   formatSchemaForPrompt,
+  proposalIsOpen,
   type DbDialect,
   type MutationProposal,
   type SequelCanvasItemData,
@@ -88,7 +90,7 @@ function proposalItemData(proposal: MutationProposal, workspaceId: string): Sequ
 
 function showProposalOnItems(context: CanvasActionContext<SequelCanvasItemData>, proposal: MutationProposal) {
   for (const existing of context.items()) {
-    if (existing.data.kind === "proposal" && existing.data.proposal.id === proposal.id && existing.data.proposal.status !== proposal.status) {
+    if (existing.data.kind === "proposal" && existing.data.proposal.id === proposal.id && showsAnotherOutcome(existing.data.proposal, proposal)) {
       context.change(existing.id, { data: proposalItemData(proposal, context.workspace.id) });
     }
   }
@@ -98,7 +100,7 @@ function withStoredProposal(data: SequelCanvasItemData): SequelCanvasItemData {
   if (data.kind !== "proposal" || !data.workspaceId) return data;
   const storage = workspaceHandle(data.workspaceId)?.storage;
   const stored = storage ? controller.getProposal(storage, data.proposal.id) : null;
-  return stored && stored.status !== data.proposal.status ? { ...data, proposal: stored } : data;
+  return stored && showsAnotherOutcome(data.proposal, stored) ? { ...data, proposal: stored } : data;
 }
 
 async function showOutcomeAndTellAgent(
@@ -115,8 +117,15 @@ async function showOutcomeAndTellAgent(
   return { proposal: stored };
 }
 
-function isPending(storage: CanvasToolContext["storage"], proposalId: string): boolean {
-  return (controller.getProposal(storage, proposalId)?.status ?? "pending") === "pending";
+/** A note or message comes only with a new status, so the status and the apply error are all a card can show differently. */
+function showsAnotherOutcome(shown: MutationProposal, stored: MutationProposal): boolean {
+  return shown.status !== stored.status || shown.applyError !== stored.applyError;
+}
+
+/** Whether Apply or Reject on its card acts on it; a proposal Sequel no longer has counts, so the card hears why. */
+function isOpen(storage: CanvasToolContext["storage"], proposalId: string): boolean {
+  const stored = controller.getProposal(storage, proposalId);
+  return !stored || proposalIsOpen(stored);
 }
 
 function proposalIdOf(item: PluginItem<SequelCanvasItemData>): string {
@@ -379,12 +388,12 @@ const host: CanvasHost<SequelCanvasItemData> = {
     switch (action.type) {
       case "apply-proposal": {
         const proposalId = proposalIdOf(item);
-        const resolvedHere = isPending(wsStorage, proposalId);
+        const resolvedHere = isOpen(wsStorage, proposalId);
         if (resolvedHere) {
           try {
             await controller.applyProposal(context.workspace.id, context.workspace.folder, wsStorage, proposalId);
           } catch (err) {
-            if (controller.getProposal(wsStorage, proposalId)?.status !== "failed") throw err;
+            if (!(err instanceof RecordedApplyFailure)) throw err;
           }
           notifyWorkspace(context.workspace.id);
         }
@@ -393,7 +402,7 @@ const host: CanvasHost<SequelCanvasItemData> = {
       case "reject-proposal": {
         const proposalId = proposalIdOf(item);
         const note = typeof action.note === "string" ? action.note : undefined;
-        const resolvedHere = isPending(wsStorage, proposalId);
+        const resolvedHere = isOpen(wsStorage, proposalId);
         controller.rejectProposal(wsStorage, proposalId, note);
         notifyWorkspace(context.workspace.id);
         return showOutcomeAndTellAgent(context, wsStorage, proposalId, resolvedHere);

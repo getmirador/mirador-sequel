@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { DIALECT_META, type MutationProposal, type RowDiffEntry } from "../sequel/model.ts";
+import { DIALECT_META, proposalIsOpen, type MutationProposal, type RowDiffEntry } from "../sequel/model.ts";
 import { layoutDiffTables, type DiffTableLayout } from "./diff-columns.ts";
 
 interface ProposalCardProps {
@@ -120,7 +120,7 @@ export function ProposalCard({ proposal, busy = false, onApply, onReject }: Prop
   const [rejectNote, setRejectNote] = useState("");
   const [acting, setActing] = useState(false);
 
-  const isPending = proposal.status === "pending";
+  const isOpen = proposalIsOpen(proposal);
   const disabled = busy || acting;
 
   const modeLabel =
@@ -206,11 +206,11 @@ export function ProposalCard({ proposal, busy = false, onApply, onReject }: Prop
         </div>
       )}
 
-      {isPending && (onApply || onReject) && (
+      {isOpen && (onApply || onReject) && (
         <div className="proposal-actions">
           {onApply && (
             <button type="button" className="btn-primary" disabled={disabled} onClick={() => void runApply()}>
-              {acting ? "Applying…" : "Apply to database"}
+              {acting ? "Applying…" : proposal.status === "failed" ? "Try again" : "Apply to database"}
             </button>
           )}
           {onReject && (
