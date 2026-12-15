@@ -18,7 +18,7 @@ A [Mirador](https://github.com/sodre90/mirador) plugin bringing a **multi-databa
 ## Features
 
 - **Zero-config discovery & host-only credentials:** Scans your workspace for SQLite/DuckDB files, `.env` URLs/variables, and `docker-compose.yml` services. Passwords and auth tokens stay strictly on the host and are redacted from UI state, canvas cards, MCP outputs, and error messages.
-- **SQL Workbench tab:** Schema Explorer sidebar, SQL editor (`⌘↵` to run, `⌘⇧↵` to EXPLAIN), sortable/filterable Data Grid with JSON Cell Inspector and CSV/JSON/Markdown copy, interactive SVG ER diagram with foreign-key connectors, visual EXPLAIN tree with full-scan warnings, and pending Proposals queue.
+- **SQL Workbench tab:** Schema Explorer sidebar, SQL editor with highlighting and table and column completion (`⌘↵` to run, `⌘⇧↵` to EXPLAIN; Run, Explain and Dry-run take just the selected part when there is one), sortable/filterable Data Grid with JSON Cell Inspector and CSV/JSON/Markdown copy, interactive SVG ER diagram with foreign-key connectors, visual EXPLAIN tree with full-scan warnings, and pending Proposals queue.
 - **Strictly read-only agent tools (`plugin_load`):**
   - `db_connections`, `db_schema`, `db_query` (also `/sequel:db_query`), and `db_explain` run strictly read-only with lexer-level SQL guards and DB-level read-only transactions.
 - **Safe transactional write approvals (`db_propose`):**

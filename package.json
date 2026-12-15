@@ -9,6 +9,13 @@
     "test:ui": "bun run build && bun test ui --timeout 60000 && SEQUEL_UI_BROWSER=webkit bun test ui --timeout 60000"
   },
   "dependencies": {
+    "@codemirror/autocomplete": "^6.20.4",
+    "@codemirror/commands": "^6.11.2",
+    "@codemirror/lang-sql": "^6.10.0",
+    "@codemirror/language": "^6.13.1",
+    "@codemirror/state": "^6.7.6",
+    "@codemirror/view": "^6.44.3",
+    "@lezer/highlight": "^1.2.5",
     "react": "19",
     "react-dom": "19",
     "tedious": "^19.0.0"

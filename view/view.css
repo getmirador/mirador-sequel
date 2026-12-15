@@ -74,7 +74,9 @@ html, body, #root {
 }
 
 .history-select {
+  flex: 1 1 140px;
   margin-left: auto;
+  min-width: 140px;
   max-width: 260px;
   font-size: 11px;
 }
@@ -425,18 +427,22 @@ button {
   flex-shrink: 0;
 }
 .sql-editor {
-  width: 100%;
-  resize: vertical;
+  height: 112px;
   min-height: 82px;
-  max-height: 280px;
-  padding: 9px 11px;
-  border: 0;
-  background: transparent;
-  color: inherit;
-  font-size: 12.5px;
-  line-height: 1.5;
-  outline: none;
+  max-height: 480px;
+  resize: vertical;
+  overflow: hidden;
 }
+.sql-editor .tok-keyword { color: light-dark(#6d28d9, #c4b5fd); font-weight: 600; }
+.sql-editor .tok-typeName { color: light-dark(#0e7490, #67e8f9); }
+.sql-editor .tok-string,
+.sql-editor .tok-string2 { color: light-dark(#15803d, #86efac); }
+.sql-editor .tok-number,
+.sql-editor .tok-bool,
+.sql-editor .tok-literal { color: light-dark(#b45309, #fcd34d); }
+.sql-editor .tok-comment { color: var(--mirador-muted, light-dark(#6b7280, #9097a6)); font-style: italic; }
+.sql-editor .tok-operator,
+.sql-editor .tok-punctuation { color: var(--mirador-muted, light-dark(#4b5563, #a1a7b3)); }
 .sql-bar {
   display: flex;
   align-items: center;

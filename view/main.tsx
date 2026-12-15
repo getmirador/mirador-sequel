@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import type { PluginItem } from "../mirador/api.ts";
 import {
@@ -21,10 +21,13 @@ import { ErGraph } from "./ErGraph.tsx";
 import { ExplainTree } from "./ExplainTree.tsx";
 import { ProposalCard } from "./ProposalCard.tsx";
 import { SqlCaption } from "./SqlCaption.tsx";
+import type { SqlEditorHandle } from "./SqlEditor.tsx";
 import { tableKeyOf } from "./table-keys.ts";
 import { TextWithCode } from "./TextWithCode.tsx";
 import { useConnectionDraft } from "./useConnectionDraft.ts";
 import viewStyles from "./view.css" with { type: "text" };
+
+const SqlEditor = lazy(() => import("./SqlEditor.tsx").then((module) => ({ default: module.SqlEditor })));
 
 type WorkbenchTab = "query" | "er" | "explain" | "proposals";
 
@@ -62,7 +65,10 @@ function WorkspaceTabApp() {
     () => state?.connections.find((c) => c.id === state.activeConnectionId) ?? state?.connections[0] ?? null,
     [state],
   );
-  const [sqlText, editSql] = useConnectionDraft(activeConn?.id ?? null, state?.drafts);
+  const { sql: sqlText, sqlConnectionId, outsideEdit, editSql, replaceSql } = useConnectionDraft(activeConn?.id ?? null, state?.drafts);
+  const sqlEditor = useRef<SqlEditorHandle | null>(null);
+  const [sqlSelected, setSqlSelected] = useState(false);
+  const sqlToRun = () => sqlEditor.current?.sqlToRun() ?? sqlText;
 
   useEffect(() => setCheckedTables([]), [activeConn?.id]);
 
@@ -113,24 +119,26 @@ function WorkspaceTabApp() {
 
   const handleRunQuery = async (overrideSql?: string) => {
     if (!activeConn) return;
-    const query = (overrideSql ?? sqlText).trim();
+    const query = (overrideSql ?? sqlToRun()).trim();
     if (!query) return;
     setActiveTab("query");
     await runAction({ type: "run-query", connectionId: activeConn.id, sql: query });
   };
 
   const handleExplain = async (analyze = false) => {
-    if (!activeConn || !sqlText.trim()) return;
+    const query = sqlToRun();
+    if (!activeConn || !query.trim()) return;
     await runAction(
-      { type: "explain-query", connectionId: activeConn.id, sql: sqlText, analyze },
+      { type: "explain-query", connectionId: activeConn.id, sql: query, analyze },
       () => setActiveTab("explain"),
     );
   };
 
   const handleDryRunWrite = async () => {
-    if (!activeConn || !sqlText.trim()) return;
+    const query = sqlToRun();
+    if (!activeConn || !query.trim()) return;
     await runAction(
-      { type: "propose-mutation", connectionId: activeConn.id, sql: sqlText },
+      { type: "propose-mutation", connectionId: activeConn.id, sql: query },
       () => setActiveTab("proposals"),
     );
   };
@@ -140,17 +148,9 @@ function WorkspaceTabApp() {
     const ref = qualifiedTableName(activeConn.dialect, table);
     const previewSql =
       activeConn.dialect === "mssql" ? `SELECT TOP 100 * FROM ${ref};` : `SELECT * FROM ${ref} LIMIT 100;`;
-    editSql(previewSql);
+    replaceSql(previewSql);
     setSchemaDrawerOpen(false);
     void handleRunQuery(previewSql);
-  };
-
-  const handleSqlKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
-      event.preventDefault();
-      if (event.shiftKey) void handleExplain(false);
-      else void handleRunQuery();
-    }
   };
 
   const handleSendCheckedSchema = async () => {
@@ -473,18 +473,24 @@ function WorkspaceTabApp() {
           ) : activeTab === "query" ? (
             <div className="query-workspace">
               <div className="sql-editor-wrap">
-                <textarea
-                  className="sql-editor mono"
-                  rows={5}
-                  value={sqlText}
-                  onChange={(e) => editSql(e.target.value)}
-                  onKeyDown={handleSqlKeyDown}
-                  placeholder="Write SQL. ⌘↵ runs it read-only, ⇧⌘↵ explains it."
-                  spellCheck={false}
-                />
+                <Suspense fallback={<div className="sql-editor" />}>
+                  <SqlEditor
+                    handle={sqlEditor}
+                    connectionId={sqlConnectionId ?? ""}
+                    sql={sqlText}
+                    outsideEdit={outsideEdit}
+                    dialect={activeConn.dialect}
+                    schema={state.schema}
+                    placeholder="Write SQL. ⌘↵ runs it read-only, or just the selected part; ⇧⌘↵ explains it."
+                    onType={editSql}
+                    onRun={() => void handleRunQuery()}
+                    onExplain={() => void handleExplain(false)}
+                    onSelectionChange={setSqlSelected}
+                  />
+                </Suspense>
                 <div className="sql-bar">
                   <button type="button" className="btn-primary btn-xs" disabled={isBusy} onClick={() => void handleRunQuery()}>
-                    {isBusy ? "Running…" : "▶ Run (⌘↵)"}
+                    {isBusy ? "Running…" : sqlSelected ? "▶ Run selection (⌘↵)" : "▶ Run (⌘↵)"}
                   </button>
                   <button type="button" className="btn-secondary btn-xs" disabled={isBusy} onClick={() => void handleExplain(false)}>
                     Explain
@@ -509,7 +515,7 @@ function WorkspaceTabApp() {
                       className="history-select mono"
                       value=""
                       onChange={(e) => {
-                        if (e.target.value) editSql(e.target.value);
+                        if (e.target.value) replaceSql(e.target.value);
                       }}
                       aria-label="Recent SQL queries"
                     >
