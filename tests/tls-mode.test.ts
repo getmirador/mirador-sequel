@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { tlsModeFor } from "../sequel/drivers/bun-sql.ts";
-import { connectPreferringTls, resolveMssql } from "../sequel/drivers/mssql.ts";
+import { connectPreferringTls, MssqlAdapter, resolveMssql } from "../sequel/drivers/mssql.ts";
 import type { ConnectionSecret } from "../sequel/model.ts";
 
 const connection = (fields: Partial<ConnectionSecret>): ConnectionSecret => ({ id: "c", name: "c", dialect: "mysql", source: "manual", ...fields });
@@ -106,5 +106,115 @@ describe("when Sequel signs in to SQL Server again without TLS", () => {
   test("a server that requires TLS reports the failed handshake, not that encryption should be turned on", async () => {
     const refused = await signInFailingWith([handshakeBrokenOff, encryptionRequired]);
     expect(refused).toEqual({ outcome: handshakeBrokenOff, encryptedAttempts: [true, false] });
+  });
+
+  /** Builds an MssqlAdapter over a stand-in tedious driver that decides per attempt whether to fail and records every encrypt flag. */
+  function adapterWithFakeServer(onConnect: (config: { server: string; options: { port: number; encrypt: boolean } }) => Error | undefined) {
+    const attempts: { server: string; port: number; encrypt: boolean }[] = [];
+    class Request {
+      constructor(
+        readonly sql: string,
+        readonly callback: (err?: Error | null, rowCount?: number) => void,
+      ) {}
+      on() {}
+    }
+    class Connection {
+      constructor(private readonly config: { server: string; options: { port: number; encrypt: boolean } }) {
+        attempts.push({ server: config.server, port: config.options.port, encrypt: config.options.encrypt });
+      }
+      on() {}
+      connect(callback: (err?: Error) => void) {
+        callback(onConnect(this.config));
+      }
+      execSqlBatch(req: Request) {
+        req.callback(null, 0);
+      }
+      close() {}
+    }
+    const tedious = { Connection, Request } as unknown as Parameters<typeof connectPreferringTls>[0];
+    return { adapter: new MssqlAdapter(async () => tedious), attempts };
+  }
+
+  test("remembers a failed TLS handshake per connection so later operations connect straight over plain TCP, including inside dryRunMutation", async () => {
+    const { adapter, attempts } = adapterWithFakeServer(({ options }) => (options.encrypt ? handshakeBrokenOff : undefined));
+    const conn = connection({ id: "old-sql", dialect: "mssql", url: "mssql://sa:pw@old.example:1433/shop" });
+
+    await adapter.testConnection(conn);
+    expect(attempts.map((a) => a.encrypt)).toEqual([true, false]);
+
+    attempts.length = 0;
+    await adapter.runReadOnlyQuery(conn, "SELECT 1");
+    expect(attempts.map((a) => a.encrypt)).toEqual([false]);
+
+    attempts.length = 0;
+    await adapter.dryRunMutation(conn, "UPDATE items SET stock = 1");
+    expect(attempts.map((a) => a.encrypt)).toEqual([false, false]);
+  });
+
+  test("does not reuse the plain-TCP shortcut across another connection id, another host or port, or a URL that requires encryption", async () => {
+    const { adapter, attempts } = adapterWithFakeServer(({ options }) => (options.encrypt ? handshakeBrokenOff : undefined));
+    const conn = connection({ id: "old-sql", dialect: "mssql", url: "mssql://sa:pw@old.example:1433/shop" });
+    await adapter.testConnection(conn);
+
+    attempts.length = 0;
+    await adapter.testConnection({ ...conn, id: "other-id" });
+    expect(attempts.map((a) => a.encrypt)).toEqual([true, false]);
+
+    attempts.length = 0;
+    await adapter.testConnection({ ...conn, url: "mssql://sa:pw@new.example:1433/shop" });
+    expect(attempts.map((a) => a.encrypt)).toEqual([true, false]);
+
+    attempts.length = 0;
+    await expect(adapter.testConnection({ ...conn, url: "mssql://sa:pw@old.example:1433/shop?encrypt=true" })).rejects.toThrow("socket hang up");
+    expect(attempts.map((a) => a.encrypt)).toEqual([true]);
+  });
+
+  test("release and close forget the remembered fallback, and a failed plain retry is never remembered", async () => {
+    const loginFailed = Object.assign(new Error("Login failed for user 'sa'."), { code: "ELOGIN" });
+    let failPlain = true;
+    const { adapter, attempts } = adapterWithFakeServer(({ options }) => {
+      if (options.encrypt) return handshakeBrokenOff;
+      return failPlain ? loginFailed : undefined;
+    });
+    const conn = connection({ id: "old-sql", dialect: "mssql", url: "mssql://sa:pw@old.example:1433/shop" });
+
+    await expect(adapter.testConnection(conn)).rejects.toThrow("Login failed");
+    expect(attempts.map((a) => a.encrypt)).toEqual([true, false]);
+
+    failPlain = false;
+    attempts.length = 0;
+    await adapter.testConnection(conn);
+    expect(attempts.map((a) => a.encrypt)).toEqual([true, false]);
+
+    await adapter.release(conn);
+    attempts.length = 0;
+    await adapter.testConnection(conn);
+    expect(attempts.map((a) => a.encrypt)).toEqual([true, false]);
+
+    await adapter.close();
+    attempts.length = 0;
+    await adapter.testConnection(conn);
+    expect(attempts.map((a) => a.encrypt)).toEqual([true, false]);
+  });
+
+  test("if a remembered plain-TCP server later requires encryption, Sequel drops the shortcut and connects over TLS again", async () => {
+    let serverRequiresTls = false;
+    const { adapter, attempts } = adapterWithFakeServer(({ options }) => {
+      if (serverRequiresTls) return options.encrypt ? undefined : encryptionRequired;
+      return options.encrypt ? handshakeBrokenOff : undefined;
+    });
+    const conn = connection({ id: "upgraded-sql", dialect: "mssql", url: "mssql://sa:pw@old.example:1433/shop" });
+
+    await adapter.testConnection(conn);
+    expect(attempts.map((a) => a.encrypt)).toEqual([true, false]);
+
+    serverRequiresTls = true;
+    attempts.length = 0;
+    await adapter.testConnection(conn);
+    expect(attempts.map((a) => a.encrypt)).toEqual([false, true]);
+
+    attempts.length = 0;
+    await adapter.testConnection(conn);
+    expect(attempts.map((a) => a.encrypt)).toEqual([true]);
   });
 });

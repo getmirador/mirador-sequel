@@ -150,17 +150,45 @@ describe.skipIf(!RUN_MSSQL)("Sequel live Docker SQL Server that forces encryptio
 
 describe.skipIf(!RUN_MSSQL)("Sequel live Docker SQL Server whose TLS handshake fails", () => {
   const port = 21434;
-  const adapter = new MssqlAdapter();
+  const encryptAttempts: boolean[] = [];
+  const adapter = new MssqlAdapter(async () => {
+    const tedious = await import("tedious");
+    class SpyConnection extends tedious.Connection {
+      constructor(config: ConstructorParameters<typeof tedious.Connection>[0]) {
+        encryptAttempts.push(Boolean(config.options?.encrypt));
+        super(config);
+      }
+    }
+    return { ...tedious, Connection: SpyConnection } as typeof tedious;
+  });
 
   // Bun's TLS starts at version 1.2, so its handshake with this server fails.
   useSqlServer(port, "[network]\ntlsprotocols = 1.0\n", urlConnection(port, "?encrypt=false"), adapter);
 
   test(
-    "SQL Server: a server whose TLS handshake fails still signs Sequel in, unencrypted, unless its URL asks for encryption",
+    "SQL Server: a server whose TLS handshake fails signs in unencrypted, skips the failed handshake on later operations until released, and still fails when encrypt=true",
     async () => {
-      const { rows } = await adapter.runReadOnlyQuery(urlConnection(port), SESSION_ENCRYPTION_SQL);
-      expect(rows[0]?.encrypt_option).toBe("FALSE");
+      const plainConn = urlConnection(port);
+
+      encryptAttempts.length = 0;
+      const first = await adapter.runReadOnlyQuery(plainConn, SESSION_ENCRYPTION_SQL);
+      expect(first.rows[0]?.encrypt_option).toBe("FALSE");
+      expect(encryptAttempts).toEqual([true, false]);
+
+      encryptAttempts.length = 0;
+      const second = await adapter.runReadOnlyQuery(plainConn, SESSION_ENCRYPTION_SQL);
+      expect(second.rows[0]?.encrypt_option).toBe("FALSE");
+      expect(encryptAttempts).toEqual([false]);
+
+      await adapter.release(plainConn);
+      encryptAttempts.length = 0;
+      const afterRelease = await adapter.runReadOnlyQuery(plainConn, SESSION_ENCRYPTION_SQL);
+      expect(afterRelease.rows[0]?.encrypt_option).toBe("FALSE");
+      expect(encryptAttempts).toEqual([true, false]);
+
+      encryptAttempts.length = 0;
       await expect(adapter.testConnection(urlConnection(port, "?encrypt=true"))).rejects.toThrow("socket hang up");
+      expect(encryptAttempts).toEqual([true]);
     },
     30_000,
   );

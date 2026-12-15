@@ -107,17 +107,41 @@ function brokeOffTlsHandshake(err: unknown): boolean {
 
 const refusedForNotEncrypting = (err: unknown) => (err as { code?: unknown } | null)?.code === "EENCRYPT";
 
+export interface MssqlPlainFallback {
+  key: string;
+  keys: Set<string>;
+}
+
 /** tedious starts TLS only when the server offers it, as "prefer" does elsewhere. A server whose TLS handshake fails is
- * reached without TLS, as Sequel reached it before it encrypted by default, unless TLS was asked for. */
-export async function connectPreferringTls(tedious: Tedious, params: MssqlParams, timeoutMs: number): Promise<TediousConnection> {
+ * reached without TLS, as Sequel reached it before it encrypted by default, unless TLS was asked for. When `plainFallback`
+ * is passed, a successful fallback is remembered so later connections skip the failed handshake until the server requires TLS
+ * or the connection is released. */
+export async function connectPreferringTls(
+  tedious: Tedious,
+  params: MssqlParams,
+  timeoutMs: number,
+  plainFallback?: MssqlPlainFallback,
+): Promise<TediousConnection> {
+  if (params.encryption === "prefer" && plainFallback?.keys.has(plainFallback.key)) {
+    try {
+      return await connectTo(tedious, params, false, timeoutMs);
+    } catch (plainErr) {
+      if (!refusedForNotEncrypting(plainErr)) throw plainErr;
+      // The server now demands encryption, so drop the plain-TCP shortcut and sign in over TLS.
+      plainFallback.keys.delete(plainFallback.key);
+      return connectTo(tedious, params, true, timeoutMs);
+    }
+  }
   try {
     return await connectTo(tedious, params, params.encryption !== "disable", timeoutMs);
   } catch (err) {
     if (params.encryption !== "prefer" || !brokeOffTlsHandshake(err)) throw err;
     // A server that requires TLS refuses the retry with "set 'encrypt' to true", which misleads: it was on.
-    return connectTo(tedious, params, false, timeoutMs).catch((plainErr) => {
+    const connection = await connectTo(tedious, params, false, timeoutMs).catch((plainErr) => {
       throw refusedForNotEncrypting(plainErr) ? err : plainErr;
     });
+    plainFallback?.keys.add(plainFallback.key);
+    return connection;
   }
 }
 
@@ -162,30 +186,55 @@ function requestQueueOn(tedious: Tedious, connection: TediousConnection) {
   };
 }
 
-async function withMssqlConnection<T>(
-  conn: ConnectionSecret,
-  fn: (exec: (sql: string) => Promise<TediousExecResult>) => Promise<T>,
-  timeoutMs = 15_000,
-): Promise<T> {
-  const tedious = await import("tedious");
-  const connection = await connectPreferringTls(tedious, resolveMssql(conn), timeoutMs);
-  const lost = new Promise<never>((_, reject) => connection.on("error", reject));
-  const requests = requestQueueOn(tedious, connection);
-  try {
-    return await Promise.race([fn(requests.exec), lost]);
-  } finally {
-    await requests.idle();
-    connection.close();
-  }
+function fallbackKeyOf(conn: ConnectionSecret, params: MssqlParams): string {
+  return `${conn.id}:${params.server}:${params.port}`;
 }
 
 /** Lazy-loaded pure-JS Microsoft SQL Server / Azure SQL adapter via tedious. */
 export class MssqlAdapter implements DbAdapter {
   readonly dialect = "mssql" as const;
+  private readonly plainFallbackKeys = new Set<string>();
+
+  constructor(private readonly loadTedious: () => Promise<Tedious> = () => import("tedious")) {}
+
+  async release(conn: ConnectionSecret): Promise<void> {
+    try {
+      this.plainFallbackKeys.delete(fallbackKeyOf(conn, resolveMssql(conn)));
+    } catch {
+      for (const key of this.plainFallbackKeys) {
+        if (key.startsWith(`${conn.id}:`)) this.plainFallbackKeys.delete(key);
+      }
+    }
+  }
+
+  async close(): Promise<void> {
+    this.plainFallbackKeys.clear();
+  }
+
+  private async withConnection<T>(
+    conn: ConnectionSecret,
+    fn: (exec: (sql: string) => Promise<TediousExecResult>) => Promise<T>,
+    timeoutMs = 15_000,
+  ): Promise<T> {
+    const tedious = await this.loadTedious();
+    const params = resolveMssql(conn);
+    const connection = await connectPreferringTls(tedious, params, timeoutMs, {
+      key: fallbackKeyOf(conn, params),
+      keys: this.plainFallbackKeys,
+    });
+    const lost = new Promise<never>((_, reject) => connection.on("error", reject));
+    const requests = requestQueueOn(tedious, connection);
+    try {
+      return await Promise.race([fn(requests.exec), lost]);
+    } finally {
+      await requests.idle();
+      connection.close();
+    }
+  }
 
   async testConnection(conn: ConnectionSecret): Promise<{ ok: boolean; version?: string; latencyMs: number }> {
     const start = performance.now();
-    const version = await withMssqlConnection(
+    const version = await this.withConnection(
       conn,
       async (exec) => {
         const res = await exec("SELECT @@VERSION AS v");
@@ -197,7 +246,7 @@ export class MssqlAdapter implements DbAdapter {
   }
 
   async introspectSchema(conn: ConnectionSecret): Promise<SchemaInfo> {
-    return withMssqlConnection(conn, async (exec) => {
+    return this.withConnection(conn, async (exec) => {
       const [dbRes, tblRes, colRes, pkRes, fkRes] = await Promise.all([
         exec("SELECT DB_NAME() AS db"),
         exec(
@@ -297,7 +346,7 @@ export class MssqlAdapter implements DbAdapter {
 
     const maxRows = Math.min(1000, Math.max(1, options.maxRows ?? DEFAULT_MAX_ROWS));
     const start = performance.now();
-    const res = await withMssqlConnection(conn, (exec) => exec(analysis.statements[0]!), options.timeoutMs);
+    const res = await this.withConnection(conn, (exec) => exec(analysis.statements[0]!), options.timeoutMs);
     const truncated = res.rows.length > maxRows;
     const rows = truncated ? res.rows.slice(0, maxRows) : res.rows;
     return {
@@ -313,7 +362,7 @@ export class MssqlAdapter implements DbAdapter {
   async explainQuery(conn: ConnectionSecret, sql: string): Promise<ExplainPlan> {
     const analysis = analyzeSql(sql);
     if (!analysis.isReadOnly || analysis.statements.length !== 1) throw new Error("EXPLAIN requires a single read-only query.");
-    const lines = await withMssqlConnection(conn, async (exec) => {
+    const lines = await this.withConnection(conn, async (exec) => {
       await exec("SET SHOWPLAN_TEXT ON");
       try {
         const res = await exec(analysis.statements[0]!);
@@ -342,7 +391,7 @@ export class MssqlAdapter implements DbAdapter {
     const quoteRef = (r: { schema?: string; table: string }) => (r.schema ? `${q(r.schema)}.${q(r.table)}` : q(r.table));
     const schema = await this.introspectSchema(conn).catch(() => null);
 
-    return withMssqlConnection(conn, async (exec) => {
+    return this.withConnection(conn, async (exec) => {
       await exec("BEGIN TRANSACTION");
       try {
         const beforeSnapshots = new Map<string, Record<string, unknown>[]>();
@@ -402,7 +451,7 @@ export class MssqlAdapter implements DbAdapter {
   async applyMutation(conn: ConnectionSecret, sql: string): Promise<ApplyResult> {
     if (conn.readOnly) throw new Error(`Connection "${conn.name}" is locked as read-only.`);
     const statements = splitStatements(sql);
-    const total = await withMssqlConnection(conn, async (exec) => {
+    const total = await this.withConnection(conn, async (exec) => {
       await exec("BEGIN TRANSACTION");
       try {
         let count = 0;
