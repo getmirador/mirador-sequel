@@ -227,8 +227,8 @@ describe("the ER graph", () => {
     await page.close();
   });
 
-  test("a schema card opens scrolled to the agent's focus tables, with no double-click hint", async () => {
-    const { published } = await ui.harness.callTool("db_schema", { connection: "wide.sqlite", tables: ["t21_entity"] });
+  test("a schema card opens scrolled to the agent's focus tables, with no double-click hint, and a click deselects one", async () => {
+    const { published } = await ui.harness.callTool("db_schema", { connection: "wide.sqlite", tables: ["T21_Entity"] });
     const page = await ui.openCard(published[0]!, { width: 900, height: 560 });
     const focused = page.locator(".er-table-group.selected");
     await focused.waitFor();
@@ -240,6 +240,9 @@ describe("the ER graph", () => {
     });
     expect(inView).toBe(true);
     expect(await page.locator(".er-hint").textContent()).not.toContain("double-click");
+
+    await focused.click();
+    expect(await page.locator(".er-table-group.selected").count()).toBe(0);
     await page.close();
   });
 

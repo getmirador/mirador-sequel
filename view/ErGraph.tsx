@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type PointerEvent } from "react";
 import { DIALECT_META, formatSchemaForPrompt, type SchemaInfo, type TableInfo } from "../sequel/model.ts";
+import { keysOfTablesNamed, tableKeyOf } from "./table-keys.ts";
 
 interface ErGraphProps {
   connectionName: string;
@@ -55,21 +56,12 @@ interface Pan {
   moved: boolean;
 }
 
-function tableKeyOf(t: Pick<TableInfo, "schema" | "name">): string {
-  return t.schema && t.schema !== "main" ? `${t.schema}.${t.name}` : t.name;
-}
-
 function clampZoom(zoom: number): number {
   return Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, zoom));
 }
 
 function wheelZoomFactor(deltaY: number): number {
   return Math.exp(-Math.max(-50, Math.min(50, deltaY)) * 0.005);
-}
-
-function layoutsNamed(layouts: TableLayout[], names: string[]): TableLayout[] {
-  const wanted = new Set(names.map((name) => name.toLowerCase()));
-  return layouts.filter((layout) => wanted.has(layout.key.toLowerCase()) || wanted.has(layout.table.name.toLowerCase()));
 }
 
 function centerOf(layouts: TableLayout[]): { x: number; y: number } {
@@ -91,7 +83,8 @@ export function ErGraph({
   onSelectedTablesChange,
 }: ErGraphProps) {
   const [search, setSearch] = useState("");
-  const [ownSelection, setOwnSelection] = useState<string[]>(() => focusTables ?? []);
+  const focusKeys = keysOfTablesNamed(schema.tables, focusTables ?? []);
+  const [ownSelection, setOwnSelection] = useState<string[]>(() => focusKeys);
   const selected = selectedTables ?? ownSelection;
   const setSelected = onSelectedTablesChange ?? setOwnSelection;
   const [zoom, setZoom] = useState(1);
@@ -198,7 +191,7 @@ export function ErGraph({
     return { layouts: placed, edges: fkEdges, width: totalW, height: totalH };
   }, [visibleTables]);
 
-  const selectedSet = useMemo(() => new Set(selected.map((s) => s.toLowerCase())), [selected]);
+  const selectedSet = useMemo(() => new Set(selected), [selected]);
 
   const zoomAround = (factor: number, point?: Point) => {
     const box = scrollBox.current;
@@ -229,7 +222,7 @@ export function ErGraph({
 
   useLayoutEffect(() => {
     const box = scrollBox.current;
-    const focused = layoutsNamed(layouts, focusTables ?? []);
+    const focused = layouts.filter((layout) => focusKeys.includes(layout.key));
     if (!box || focused.length === 0) return;
     const center = centerOf(focused);
     box.scrollTo({ left: Math.max(0, center.x * zoom - box.clientWidth / 2), top: Math.max(0, center.y * zoom - box.clientHeight / 2) });
@@ -288,15 +281,14 @@ export function ErGraph({
   };
 
   const toggleSelect = (key: string) => {
-    const sameTable = (picked: string) => picked.toLowerCase() === key.toLowerCase();
-    setSelected(selected.some(sameTable) ? selected.filter((picked) => !sameTable(picked)) : [...selected, key]);
+    setSelected(selectedSet.has(key) ? selected.filter((picked) => picked !== key) : [...selected, key]);
   };
 
   const handleSendSelected = () => {
     if (!onAskAgent) return;
     const chosen =
       selected.length > 0
-        ? schema.tables.filter((t) => selectedSet.has(tableKeyOf(t).toLowerCase()) || selectedSet.has(t.name.toLowerCase()))
+        ? schema.tables.filter((t) => selectedSet.has(tableKeyOf(t)))
         : visibleTables.slice(0, 10);
     onAskAgent(formatSchemaForPrompt(connectionName, schema.dialect, chosen));
   };
@@ -392,7 +384,7 @@ export function ErGraph({
 
             {/* Table nodes */}
             {layouts.map((node) => {
-              const isSelected = selectedSet.has(node.key.toLowerCase()) || selectedSet.has(node.table.name.toLowerCase());
+              const isSelected = selectedSet.has(node.key);
               const fkCols = new Set(node.table.foreignKeys.map((fk) => fk.column));
               return (
                 <g

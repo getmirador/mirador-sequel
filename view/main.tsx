@@ -21,6 +21,7 @@ import { ErGraph } from "./ErGraph.tsx";
 import { ExplainTree } from "./ExplainTree.tsx";
 import { ProposalCard } from "./ProposalCard.tsx";
 import { SqlCaption } from "./SqlCaption.tsx";
+import { tableKeyOf } from "./table-keys.ts";
 import { TextWithCode } from "./TextWithCode.tsx";
 import { useConnectionDraft } from "./useConnectionDraft.ts";
 import viewStyles from "./view.css" with { type: "text" };
@@ -376,7 +377,7 @@ function WorkspaceTabApp() {
               <div className="muted-text pad-sm">No matching tables.</div>
             ) : (
               filteredTables.map((table) => {
-                const key = table.schema && table.schema !== "main" ? `${table.schema}.${table.name}` : table.name;
+                const key = tableKeyOf(table);
                 const expanded = Boolean(expandedTables[key]);
                 const checked = checkedTables.includes(key);
                 const fkSet = new Set(table.foreignKeys.map((fk) => fk.column));
