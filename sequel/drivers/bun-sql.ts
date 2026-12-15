@@ -58,8 +58,12 @@ export function tlsModeFor(dialect: BunSqlDialect, conn: ConnectionSecret): Conn
   return url && !namesTlsMode(url) ? "prefer" : undefined;
 }
 
-function createSqlClient(dialect: BunSqlDialect, conn: ConnectionSecret): SQL {
-  const tls = tlsModeFor(dialect, conn);
+function failedTlsHandshake(err: unknown): boolean {
+  const { code, message } = (err ?? {}) as { code?: unknown; message?: unknown };
+  return code === "EPROTO" || String(message).includes("SSL routines");
+}
+
+function createSqlClient(dialect: BunSqlDialect, conn: ConnectionSecret, tls: ConnectionSecret["tls"]): SQL {
   const common = {
     max: 4,
     idleTimeout: 30,
@@ -102,7 +106,7 @@ function affectedCountOf(result: unknown): number {
 
 /** Native Bun.SQL adapter supporting PostgreSQL (+ CockroachDB/Supabase/Neon), MySQL (+ TiDB/PlanetScale), and MariaDB. */
 export class BunSqlAdapter implements DbAdapter {
-  private readonly pools = new Map<string, SQL>();
+  private readonly pools = new Map<string, Promise<SQL>>();
 
   constructor(readonly dialect: BunSqlDialect) {}
 
@@ -110,33 +114,54 @@ export class BunSqlAdapter implements DbAdapter {
     return `${conn.id}:${conn.url ?? ""}:${conn.host ?? ""}:${conn.port ?? ""}:${conn.database ?? ""}:${conn.username ?? ""}`;
   }
 
-  private clientFor(conn: ConnectionSecret): SQL {
+  private clientFor(conn: ConnectionSecret): Promise<SQL> {
     const key = this.poolKey(conn);
-    let client = this.pools.get(key);
-    if (!client) {
-      client = createSqlClient(this.dialect, conn);
-      this.pools.set(key, client);
+    const open = this.pools.get(key);
+    if (open) return open;
+    const opening = this.openPool(conn);
+    this.pools.set(key, opening);
+    opening.catch(() => {
+      if (this.pools.get(key) === opening) this.pools.delete(key);
+    });
+    return opening;
+  }
+
+  /**
+   * Bun's "prefer" goes on over plain TCP when the server offers no TLS, but not when the TLS handshake
+   * fails, say on a server whose TLS versions or ciphers Bun doesn't speak; Sequel reached those over
+   * plain TCP before it preferred TLS.
+   */
+  private async openPool(conn: ConnectionSecret): Promise<SQL> {
+    const tls = tlsModeFor(this.dialect, conn);
+    const pool = createSqlClient(this.dialect, conn, tls);
+    if (tls !== "prefer") return pool;
+    try {
+      await pool.unsafe("SELECT 1");
+      return pool;
+    } catch (err) {
+      await pool.close().catch(() => {});
+      if (!failedTlsHandshake(err)) throw err;
+      return createSqlClient(this.dialect, conn, "disable");
     }
-    return client;
   }
 
   async release(conn: ConnectionSecret): Promise<void> {
     const key = this.poolKey(conn);
     const client = this.pools.get(key);
     this.pools.delete(key);
-    await client?.close().catch(() => {});
+    await client?.then((sql) => sql.close()).catch(() => {});
   }
 
   async close(): Promise<void> {
     for (const client of this.pools.values()) {
-      await client.close().catch(() => {});
+      await client.then((sql) => sql.close()).catch(() => {});
     }
     this.pools.clear();
   }
 
   async testConnection(conn: ConnectionSecret): Promise<{ ok: boolean; version?: string; latencyMs: number }> {
     const start = performance.now();
-    const sql = this.clientFor(conn);
+    const sql = await this.clientFor(conn);
     const query = this.dialect === "postgres" ? "SELECT version() AS v" : "SELECT VERSION() AS v";
     const rows = toRowArray(await sql.unsafe(query));
     const version = rows[0]?.v ? String(rows[0].v).split("\n")[0]?.slice(0, 90) : DIALECT_META[this.dialect].label;
@@ -144,7 +169,7 @@ export class BunSqlAdapter implements DbAdapter {
   }
 
   async introspectSchema(conn: ConnectionSecret): Promise<SchemaInfo> {
-    const sql = this.clientFor(conn);
+    const sql = await this.clientFor(conn);
     if (this.dialect === "postgres") {
       return this.introspectPostgres(sql, conn.database);
     }
@@ -421,7 +446,7 @@ export class BunSqlAdapter implements DbAdapter {
 
     const maxRows = Math.min(1000, Math.max(1, options.maxRows ?? DEFAULT_MAX_ROWS));
     const timeoutMs = Math.min(60_000, Math.max(1000, options.timeoutMs ?? DEFAULT_TIMEOUT_MS));
-    const sql = this.clientFor(conn);
+    const sql = await this.clientFor(conn);
     const start = performance.now();
 
     let rawRows: Record<string, unknown>[];
@@ -473,7 +498,7 @@ export class BunSqlAdapter implements DbAdapter {
       throw new Error("EXPLAIN requires a single read-only query.");
     }
     const targetSql = analysis.statements[0]!.replace(/^EXPLAIN(?:\s*\([^)]*\))?\s+/i, "");
-    const sql = this.clientFor(conn);
+    const sql = await this.clientFor(conn);
     const analyze = options.analyze === true;
 
     if (this.dialect === "postgres") {
@@ -531,7 +556,7 @@ export class BunSqlAdapter implements DbAdapter {
       };
     }
 
-    const sql = this.clientFor(conn);
+    const sql = await this.clientFor(conn);
     const schema = await this.introspectSchema(conn).catch(() => null);
     const q = DIALECT_META[this.dialect].quoteId;
 
@@ -632,7 +657,7 @@ export class BunSqlAdapter implements DbAdapter {
     const analysis = analyzeSql(sqlText);
     if (analysis.statements.length === 0) throw new Error("Mutation SQL is empty.");
 
-    const sql = this.clientFor(conn);
+    const sql = await this.clientFor(conn);
     // For MySQL/MariaDB DDL, execute directly because DDL auto-commits; otherwise wrap atomically in a transaction.
     if (this.dialect !== "postgres" && analysis.isDdl) {
       let total = 0;

@@ -1,24 +1,10 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { BunSqlAdapter } from "../sequel/drivers/bun-sql.ts";
 import type { ConnectionSecret } from "../sequel/model.ts";
+import { runDocker, waitUntilReady } from "./docker.ts";
 
 const RUN_PG = process.env.SEQUEL_DOCKER_TESTS === "1" || process.env.SEQUEL_DOCKER_PG === "1";
 const RUN_MYSQL = process.env.SEQUEL_DOCKER_TESTS === "1" || process.env.SEQUEL_DOCKER_MYSQL === "1";
-
-async function waitUntilReady(fn: () => Promise<unknown>, timeoutMs = 45_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  let lastErr: unknown;
-  while (Date.now() < deadline) {
-    try {
-      await fn();
-      return;
-    } catch (err) {
-      lastErr = err;
-      await new Promise((r) => setTimeout(r, 700));
-    }
-  }
-  throw lastErr ?? new Error("Timed out waiting for container database.");
-}
 
 /** Closing a pool ends its server sessions asynchronously, so the count may lag the close by a moment. */
 async function untilNoSessions(sessions: () => Promise<number>): Promise<void> {
@@ -31,13 +17,6 @@ async function untilNoSessions(sessions: () => Promise<number>): Promise<void> {
 async function sessionCipherOf(adapter: BunSqlAdapter, conn: ConnectionSecret): Promise<string> {
   const { rows } = await adapter.runReadOnlyQuery(conn, "SHOW SESSION STATUS LIKE 'Ssl_cipher'");
   return String(rows[0]?.Value ?? "");
-}
-
-async function runDocker(args: string[]): Promise<string> {
-  const proc = Bun.spawn(["docker", ...args], { stdin: "ignore", stdout: "pipe", stderr: "pipe" });
-  const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
-  if (code !== 0) throw new Error(`docker ${args.join(" ")} failed: ${err.trim()}`);
-  return out.trim();
 }
 
 describe.skipIf(!RUN_PG)("Sequel live Docker PostgreSQL integration", () => {
@@ -307,5 +286,56 @@ describe.skipIf(!RUN_MYSQL)("Sequel live Docker MariaDB without TLS", () => {
     const { rows } = await mariaAdapter.runReadOnlyQuery(mariaConn, "SHOW VARIABLES LIKE 'have_ssl'");
     expect(rows[0]?.Value).toBe("DISABLED");
     expect(await sessionCipherOf(mariaAdapter, mariaConn)).toBe("");
+  });
+});
+
+describe.skipIf(!RUN_MYSQL)("Sequel live Docker MySQL whose TLS handshake fails", () => {
+  const name = `sequel-test-my-hs-${Date.now()}`;
+  const port = 23308;
+  const adapter = new BunSqlAdapter("mysql");
+  // The server's OpenSSL speaks this TLS 1.3 suite and Bun's BoringSSL doesn't, so only Bun's handshake fails.
+  const onlyCipher = "TLS_AES_128_CCM_SHA256";
+
+  const conn: ConnectionSecret = {
+    id: "docker-my-hs",
+    name: "Docker MySQL with a TLS suite Bun lacks",
+    dialect: "mysql",
+    source: "manual",
+    url: `mysql://sequel:sequelpw@127.0.0.1:${port}/sequeldb`,
+  };
+
+  beforeAll(async () => {
+    await runDocker([
+      "run",
+      "-d",
+      "--rm",
+      "--name",
+      name,
+      "-e",
+      "MYSQL_ROOT_PASSWORD=rootpw",
+      "-e",
+      "MYSQL_USER=sequel",
+      "-e",
+      "MYSQL_PASSWORD=sequelpw",
+      "-e",
+      "MYSQL_DATABASE=sequeldb",
+      "-p",
+      `127.0.0.1:${port}:3306`,
+      process.env.SEQUEL_MYSQL_IMAGE || "mysql:8.4",
+      "--tls-version=TLSv1.3",
+      `--tls-ciphersuites=${onlyCipher}`,
+    ]);
+    // Its own client signing in over TLS caches sequel's password, so a plain TCP sign-in needs no RSA key, as with an old server's native passwords.
+    const signInOverTls = ["exec", name, "mysql", "-usequel", "-psequelpw", "-h127.0.0.1", "--ssl-mode=REQUIRED", `--tls-ciphersuites=${onlyCipher}`, "-e", "SELECT 1"];
+    await waitUntilReady(() => runDocker(signInOverTls), 90_000);
+  }, 120_000);
+
+  afterAll(async () => {
+    await adapter.close();
+    await runDocker(["rm", "-f", name]).catch(() => {});
+  });
+
+  test("MySQL: a server whose TLS handshake fails still signs Sequel in, over plain TCP", async () => {
+    expect(await sessionCipherOf(adapter, conn)).toBe("");
   });
 });
