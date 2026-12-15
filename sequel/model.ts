@@ -284,6 +284,8 @@ export interface QueryHistoryEntry {
 export interface SavedConnection {
   connection: ConnectionPublic;
   alreadyListed: boolean;
+  /** The listed entry was saved here with another password or token, and now signs in with the typed one. */
+  signInUpdated: boolean;
 }
 
 export interface SequelTabState {
@@ -350,18 +352,32 @@ export function inferDialectFromTarget(raw: string): DbDialect | null {
   return null;
 }
 
+const SECRET_URL_PARAMS = ["password", "pass", "pwd", "token", "authToken", "auth_token", "secret", "apikey", "api_key"];
+
 /** Strips password and auth tokens from a URL for safe display/logging. */
 export function redactUrl(rawUrl: string): string {
   const MARKER = "__SEQUEL_REDACTED__";
   try {
     const parsed = new URL(rawUrl);
     if (parsed.password) parsed.password = MARKER;
-    for (const key of ["password", "pass", "pwd", "token", "authToken", "auth_token", "secret", "apikey", "api_key"]) {
+    for (const key of SECRET_URL_PARAMS) {
       if (parsed.searchParams.has(key)) parsed.searchParams.set(key, MARKER);
     }
     return parsed.toString().split(MARKER).join("••••");
   } catch {
     return rawUrl.replace(/(:\/\/[^:/@\s]+:)[^@\s]+(@)/g, "$1••••$2");
+  }
+}
+
+/** The URL with its password and secret parameters left out, so two URLs to one database compare equal whatever they sign in with. */
+export function urlWithoutSecrets(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    parsed.password = "";
+    for (const key of SECRET_URL_PARAMS) parsed.searchParams.delete(key);
+    return parsed.toString();
+  } catch {
+    return rawUrl.replace(/(:\/\/[^:/@\s]+):[^@\s]+@/g, "$1@");
   }
 }
 

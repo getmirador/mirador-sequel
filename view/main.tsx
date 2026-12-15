@@ -90,10 +90,18 @@ function WorkspaceTabApp() {
     }
   }, []);
 
-  const handleConnectionSaved = ({ connection, alreadyListed }: SavedConnection) => {
+  const handleConnectionSaved = ({ connection, alreadyListed, signInUpdated }: SavedConnection) => {
     setShowAddConn(false);
     setBannerError(null);
-    setInfoNotice(alreadyListed ? `${connection.name} was already listed, so it's selected now.` : `Saved ${connection.name}.`);
+    const staysSelected = connection.id === activeConn?.id;
+    if (signInUpdated && staysSelected) void loadSchemaShowingErrorsInSidebar(connection.id);
+    setInfoNotice(
+      signInUpdated
+        ? `${connection.name} was already listed, so it now signs in with what you typed.`
+        : alreadyListed
+          ? `${connection.name} was already listed, so it's selected now.`
+          : `Saved ${connection.name}.`,
+    );
   };
 
   const handleTestConnection = async () => {

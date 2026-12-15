@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { WorkspaceTabContext } from "../mirador/api.ts";
 import host from "../host.ts";
-import { SequelController } from "../sequel/controller.ts";
+import { SequelController, type AddConnectionInput } from "../sequel/controller.ts";
 import type { AdapterRegistry } from "../sequel/drivers/index.ts";
 import type { SavedConnection, SequelTabState } from "../sequel/model.ts";
 import { memoryStorage, openWorkspaceTab } from "./fakes.ts";
@@ -149,12 +149,58 @@ describe("adding a database in the Sequel tab", () => {
     const controller = new SequelController();
     const postgresPools = postgresPoolsOf(controller);
     const storage = memoryStorage();
-    const { connection } = controller.addManualConnection("ws-remove", dir, storage, { dialect: "postgres", host: "127.0.0.1", port: 1 });
+    const { connection } = await controller.addManualConnection("ws-remove", dir, storage, { dialect: "postgres", host: "127.0.0.1", port: 1 });
     await controller.testConnection("ws-remove", dir, storage, connection.id).catch(() => {});
     expect(postgresPools.size).toBe(1);
 
     await controller.removeManualConnection("ws-remove", storage, connection.id);
 
     expect(postgresPools.size).toBe(0);
+  });
+
+  /** Saves `first`, opens it once so it has a pool and an error, then saves `corrected`; returns what the second save did. */
+  async function saveThenCorrect(workspaceId: string, first: AddConnectionInput, corrected: AddConnectionInput) {
+    const controller = new SequelController();
+    const postgresPools = postgresPoolsOf(controller);
+    const storage = memoryStorage();
+    const saved = await controller.addManualConnection(workspaceId, dir, storage, first);
+    await controller.testConnection(workspaceId, dir, storage, saved.connection.id).catch(() => {});
+    expect(postgresPools.size).toBe(1);
+    expect(controller.listConnections(workspaceId, dir, storage).find((c) => c.id === saved.connection.id)?.lastError).toContain("127.0.0.1:1");
+
+    const again = await controller.addManualConnection(workspaceId, dir, storage, corrected);
+    const manual = controller.listConnections(workspaceId, dir, storage).filter((c) => c.source === "manual");
+    return { saved, again, manual, postgresPools, signIn: () => controller.resolveConnection(workspaceId, dir, storage, again.connection.id) };
+  }
+
+  test("correcting a saved server's password updates that entry and closes what the old password opened", async () => {
+    const server = { dialect: "postgres", host: "127.0.0.1", port: 1, database: "shop", username: "app" } as const;
+    const { saved, again, manual, postgresPools, signIn } = await saveThenCorrect("ws-resign-host", { ...server, password: "wrong" }, { ...server, password: "right" });
+
+    expect(again).toMatchObject({ alreadyListed: true, signInUpdated: true, connection: { id: saved.connection.id, lastError: null } });
+    expect(manual).toHaveLength(1);
+    expect(postgresPools.size).toBe(0);
+    expect(signIn().password).toBe("right");
+  });
+
+  test("adding the missing password to a saved server URL updates that entry and closes what the URL without it opened", async () => {
+    const { saved, again, manual, postgresPools, signIn } = await saveThenCorrect(
+      "ws-resign-url",
+      { url: "postgres://app@127.0.0.1:1/shop" },
+      { url: "postgres://app:right@127.0.0.1:1/shop" },
+    );
+
+    expect(again).toMatchObject({ alreadyListed: true, signInUpdated: true, connection: { id: saved.connection.id, lastError: null } });
+    expect(manual).toHaveLength(1);
+    expect(postgresPools.size).toBe(0);
+    expect(signIn().url).toBe("postgres://app:right@127.0.0.1:1/shop");
+  });
+
+  test("another user on a saved server is saved as an entry of its own", async () => {
+    const server = { dialect: "postgres", host: "127.0.0.1", port: 1, database: "shop" } as const;
+    const { again, manual } = await saveThenCorrect("ws-resign-user", { ...server, username: "app" }, { ...server, username: "admin" });
+
+    expect(again).toMatchObject({ alreadyListed: false, signInUpdated: false });
+    expect(manual).toHaveLength(2);
   });
 });

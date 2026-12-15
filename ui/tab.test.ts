@@ -54,6 +54,32 @@ describe("the Sequel tab", () => {
     await page.close();
   });
 
+  test("saving a server again with a corrected password updates it instead of listing it twice", async () => {
+    const page = await ui.openTab({ width: 1100, height: 500 });
+    await chooseConnection(page, /shop\.sqlite/, "orders");
+    const saveServer = async (password: string) => {
+      await page.getByRole("button", { name: "Add database" }).click();
+      const form = page.locator(".add-conn-panel");
+      await form.getByLabel("Database type").selectOption("postgres");
+      await form.getByRole("radio", { name: "Host and port" }).click();
+      for (const [label, value] of [["Host", "127.0.0.1"], ["Port", "1"], ["Database", "shop"], ["User", "app"], ["Password", password]]) {
+        await form.getByLabel(label!, { exact: true }).fill(value!);
+      }
+      await form.getByRole("button", { name: "Save" }).click();
+    };
+
+    const schemaLoads = () => ui.harness.actions.filter((action) => action.type === "load-schema").length;
+    await saveServer("wrong");
+    await page.getByText("Saved PostgreSQL (shop).").waitFor();
+    const loadsBeforeCorrecting = schemaLoads();
+    await saveServer("right");
+    await page.getByText("PostgreSQL (shop) was already listed, so it now signs in with what you typed.").waitFor();
+    await waitUntil(() => schemaLoads() > loadsBeforeCorrecting, "the schema loads again with the corrected password");
+
+    expect(await page.locator("select.conn-select").first().locator("option", { hasText: "PostgreSQL (shop)" }).count()).toBe(1);
+    await page.close();
+  });
+
   test("Ask agent about the schema puts it in your message instead of sending it", async () => {
     const page = await ui.openTab();
     await chooseConnection(page, /shop\.sqlite/, "orders");

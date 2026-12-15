@@ -8,6 +8,7 @@ import {
   inferDialectFromTarget,
   proposalIsOpen,
   toPublicConnection,
+  urlWithoutSecrets,
   type ConnectionPublic,
   type ConnectionSecret,
   type DbDialect,
@@ -132,11 +133,16 @@ function connectionFromInput(input: AddConnectionInput, id: string, workspaceFol
   };
 }
 
-function sameDatabase(a: ConnectionSecret, b: ConnectionSecret): boolean {
+/** Whether both reach one database as one user, whatever password or token they sign in with. */
+function sameDatabaseAndUser(a: ConnectionSecret, b: ConnectionSecret): boolean {
   if (a.dialect !== b.dialect) return false;
   if (a.filePath || b.filePath) return a.filePath === b.filePath;
-  if (a.url || b.url) return a.url === b.url && a.authToken === b.authToken;
-  return a.host === b.host && a.port === b.port && a.database === b.database && a.username === b.username && a.password === b.password;
+  if (a.url || b.url) return a.url !== undefined && b.url !== undefined && urlWithoutSecrets(a.url) === urlWithoutSecrets(b.url);
+  return a.host === b.host && a.port === b.port && a.database === b.database && a.username === b.username;
+}
+
+function sameSignIn(a: ConnectionSecret, b: ConnectionSecret): boolean {
+  return a.url === b.url && a.password === b.password && a.authToken === b.authToken;
 }
 
 /** The proposal with a new outcome; its agent hears again only when the outcome is a different one. */
@@ -337,14 +343,17 @@ export class SequelController {
     this.writeMeta(storage, meta);
   }
 
-  addManualConnection(workspaceId: string, workspaceFolder: string, storage: CanvasPluginStorage, input: AddConnectionInput): SavedConnection {
+  async addManualConnection(workspaceId: string, workspaceFolder: string, storage: CanvasPluginStorage, input: AddConnectionInput): Promise<SavedConnection> {
     const typed = connectionFromInput(input, uniqueId("manual"), workspaceFolder);
-    const listed = this.allSecrets(workspaceId, workspaceFolder, storage).find((conn) => sameDatabase(conn, typed));
-    if (!listed) {
+    const listedAs = (find: (conn: ConnectionSecret) => boolean) => this.allSecrets(workspaceId, workspaceFolder, storage).find(find);
+    const sameAsTyped = listedAs((conn) => sameDatabaseAndUser(conn, typed) && sameSignIn(conn, typed));
+    const resignedId = sameAsTyped ? null : await this.signSavedTwinInAs(workspaceId, storage, typed);
+    if (!sameAsTyped && !resignedId) {
       const secrets = this.readSecrets(storage);
       secrets.manualConnections = [typed, ...secrets.manualConnections];
       this.writeSecrets(storage, secrets);
     }
+    const listed = sameAsTyped ?? listedAs((conn) => conn.id === resignedId);
     const locksListed = Boolean(listed && typed.readOnly && !listed.readOnly);
     const chosen = listed ? { ...listed, readOnly: listed.readOnly || typed.readOnly } : typed;
 
@@ -356,7 +365,23 @@ export class SequelController {
     return {
       connection: toPublicConnection(chosen, this.connErrors.get(`${workspaceId}:${chosen.id}`) ?? null),
       alreadyListed: Boolean(listed),
+      signInUpdated: Boolean(resignedId),
     };
+  }
+
+  /**
+   * Gives the entry saved here for the typed database and user the typed password or token, closing what its old one
+   * opened, and returns its id; null when no such entry is saved. Discovered entries stay as their files say.
+   */
+  private async signSavedTwinInAs(workspaceId: string, storage: CanvasPluginStorage, typed: ConnectionSecret): Promise<string | null> {
+    const secrets = this.readSecrets(storage);
+    const outdated = secrets.manualConnections.find((conn) => sameDatabaseAndUser(conn, typed));
+    if (!outdated) return null;
+    const resigned: ConnectionSecret = { ...outdated, url: typed.url, password: typed.password, authToken: typed.authToken };
+    secrets.manualConnections = secrets.manualConnections.map((conn) => (conn === outdated ? resigned : conn));
+    this.writeSecrets(storage, secrets);
+    await this.closeConnection(workspaceId, outdated);
+    return outdated.id;
   }
 
   async testUnsavedConnection(workspaceFolder: string, input: AddConnectionInput): Promise<{ ok: boolean; version?: string; latencyMs: number }> {
@@ -376,21 +401,22 @@ export class SequelController {
     const removed = secrets.manualConnections.find((c) => c.id === connectionId);
     secrets.manualConnections = secrets.manualConnections.filter((c) => c.id !== connectionId);
     this.writeSecrets(storage, secrets);
-    this.forgetConnection(workspaceId, connectionId);
     const meta = this.readMeta(storage);
     if (meta.activeConnectionId === connectionId) meta.activeConnectionId = null;
     this.writeMeta(storage, meta);
     const { [connectionId]: _, ...otherDrafts } = this.readDrafts(storage);
     storage.set(DRAFTS_KEY, otherDrafts);
-    if (removed) await this.registry.get(removed.dialect).release?.(removed);
+    if (removed) await this.closeConnection(workspaceId, removed);
   }
 
-  private forgetConnection(workspaceId: string, connectionId: string) {
-    const key = `${workspaceId}:${connectionId}`;
+  /** Closes the pool `connection` opened and forgets its schema, last result, last plan and error. */
+  private async closeConnection(workspaceId: string, connection: ConnectionSecret) {
+    const key = `${workspaceId}:${connection.id}`;
     this.schemaCache.delete(key);
     this.lastQueries.delete(key);
     this.lastExplains.delete(key);
     this.connErrors.delete(key);
+    await this.registry.get(connection.dialect).release?.(connection);
   }
 
   async testConnection(
