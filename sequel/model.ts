@@ -122,8 +122,36 @@ export interface ConnectionSecret {
   username?: string;
   password?: string;
   authToken?: string;
-  tls?: "disable" | "prefer" | "require";
+  tls?: TlsMode;
   readOnly?: boolean;
+}
+
+export type TlsMode = "disable" | "prefer" | "require";
+
+/** The dialects whose drivers take a TLS mode Sequel can set. */
+export function takesTlsMode(dialect: DbDialect): boolean {
+  return dialect === "postgres" || dialect === "mysql" || dialect === "mariadb" || dialect === "mssql";
+}
+
+/** What an agent knows of a database it asks the user to add. It never holds a password or token: the user types those on its card. */
+export interface ConnectionDraft {
+  dialect: DbDialect;
+  name?: string;
+  url?: string;
+  filePath?: string;
+  host?: string;
+  port?: number;
+  database?: string;
+  username?: string;
+  tls?: TlsMode;
+  readOnly?: boolean;
+}
+
+/** What the user types on an agent's Add database card, out of the agent's sight; null when there's no field for it. */
+export function secretTypedOnCard(draft: ConnectionDraft): "password" | "auth token" | null {
+  if (draft.dialect === "libsql") return "auth token";
+  if (draft.dialect === "sqlite" || draft.dialect === "duckdb" || draft.url) return null;
+  return "password";
 }
 
 /** Redacted connection summary safe to send to the React view and MCP agents. */
@@ -333,6 +361,13 @@ export type SequelCanvasItemData =
       kind: "proposal";
       proposal: MutationProposal;
       workspaceId?: string;
+    }
+  | {
+      kind: "connection";
+      draft: ConnectionDraft;
+      reason?: string;
+      saved?: ConnectionPublic;
+      createdAt: number;
     };
 
 /** Infers dialect from a connection URL scheme or file extension. */
@@ -367,6 +402,14 @@ export function redactUrl(rawUrl: string): string {
   } catch {
     return rawUrl.replace(/(:\/\/[^:/@\s]+:)[^@\s]+(@)/g, "$1••••$2");
   }
+}
+
+const PASSWORD_BEFORE_HOST = /:\/\/[^/@\s]*:[^/@\s]*@/;
+const SECRET_KEY = new RegExp(`(?:^|[?&;])\\s*(?:ssl)?(?:${SECRET_URL_PARAMS.join("|")})\\s*=`, "i");
+
+/** Read as text rather than parsed, so a URL `new URL` rejects or a `key=value;` connection string is caught as well. */
+export function urlCarriesSecrets(rawUrl: string): boolean {
+  return PASSWORD_BEFORE_HOST.test(rawUrl) || SECRET_KEY.test(rawUrl);
 }
 
 /** The URL with its password and secret parameters left out, so two URLs to one database compare equal whatever they sign in with. */

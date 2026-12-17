@@ -9,17 +9,20 @@ import type {
 import {
   RecordedApplyFailure,
   SequelController,
+  draftConnection,
   type AddConnectionInput,
   summarizeExplainForAgent,
   summarizeProposalForAgent,
   summarizeProposalOutcomeForAgent,
   summarizeQueryForAgent,
+  summarizeSavedConnectionForAgent,
   summarizeSchemaForAgent,
 } from "./sequel/controller.ts";
 import {
   DIALECT_META,
   formatSchemaForPrompt,
   proposalIsOpen,
+  secretTypedOnCard,
   type DbDialect,
   type MutationProposal,
   type SequelCanvasItemData,
@@ -128,6 +131,18 @@ function isOpen(storage: CanvasToolContext["storage"], proposalId: string): bool
   return !stored || proposalIsOpen(stored);
 }
 
+type ConnectionCard = Extract<SequelCanvasItemData, { kind: "connection" }>;
+
+function connectionCardOf(item: PluginItem<SequelCanvasItemData>): ConnectionCard {
+  if (item.data.kind !== "connection") throw new Error("Not an Add database card.");
+  return item.data;
+}
+
+function whatTheUserDoesOn(draft: ConnectionCard["draft"]): string {
+  const secret = secretTypedOnCard(draft);
+  return secret ? `types the ${secret} on it, if it needs one, and clicks Save` : "checks it and clicks Save";
+}
+
 function proposalIdOf(item: PluginItem<SequelCanvasItemData>): string {
   if (item.data.kind !== "proposal") throw new Error("Not a proposal item.");
   return item.data.proposal.id;
@@ -136,9 +151,9 @@ function proposalIdOf(item: PluginItem<SequelCanvasItemData>): string {
 const host: CanvasHost<SequelCanvasItemData> = {
   guidance: {
     summary:
-      "multi-database SQL workbench (PostgreSQL, MySQL, MariaDB, SQLite, ClickHouse, DuckDB, LibSQL/Turso, SQL Server), interactive ER schema graphs, read-only queries, EXPLAIN plans, and transactional dry-run row-diff approvals; when inspecting schemas, querying databases, optimizing SQL, or proposing data/schema changes.",
+      "multi-database SQL workbench (PostgreSQL, MySQL, MariaDB, SQLite, ClickHouse, DuckDB, LibSQL/Turso, SQL Server), interactive ER schema graphs, read-only queries, EXPLAIN plans, and transactional dry-run row-diff approvals; when inspecting schemas, querying databases, optimizing SQL, proposing data/schema changes, or adding a database connection.",
     instructions:
-      "Sequel discovers workspace databases (.sqlite/.duckdb files, .env URLs, docker-compose services) and connects across PostgreSQL, MySQL, MariaDB, SQLite, ClickHouse, DuckDB, LibSQL/Turso, and SQL Server while keeping credentials host-only. Start with db_connections or db_schema to see tables, columns, and foreign keys; run strictly read-only SELECTs with db_query; inspect bottlenecks with db_explain; and ALWAYS propose writes/DDL through db_propose, which dry-runs inside BEGIN…ROLLBACK (or on a SQLite/DuckDB copy) and publishes a before/after row-diff card for the user to Apply or Reject. Call plugin_guide({ plugin: \"sequel\" }) for full guidance.",
+      "Sequel discovers workspace databases (.sqlite/.duckdb files, .env URLs, docker-compose services) and connects across PostgreSQL, MySQL, MariaDB, SQLite, ClickHouse, DuckDB, LibSQL/Turso, and SQL Server while keeping credentials host-only. Start with db_connections or db_schema to see tables, columns, and foreign keys. When the database isn't listed, call db_add_connection with its host, port, database, username and TLS mode (never a password): it publishes an Add database card where the user types the password and saves it, and you hear the new connection's id. Then run strictly read-only SELECTs with db_query; inspect bottlenecks with db_explain; and ALWAYS propose writes/DDL through db_propose, which dry-runs inside BEGIN…ROLLBACK (or on a SQLite/DuckDB copy) and publishes a before/after row-diff card for the user to Apply or Reject. Call plugin_guide({ plugin: \"sequel\" }) for full guidance.",
     often:
       "When the user asks about database tables, data rows, query performance, or data fixes, use Sequel's db_schema, db_query, db_explain, and db_propose tools so results render visually on the canvas instead of ASCII tables.",
   },
@@ -187,6 +202,12 @@ const host: CanvasHost<SequelCanvasItemData> = {
       },
       listed: (item) => withStoredProposal(item.data),
     },
+    connection: {
+      icon: "⛁",
+      placement: "page",
+      opensWithRoom: { setting: "open-items" },
+      outcome: (data) => (data.kind === "connection" ? (data.saved ? "saved" : "waiting for you") : undefined),
+    },
   },
 
   tools: {
@@ -205,7 +226,7 @@ const host: CanvasHost<SequelCanvasItemData> = {
         const list = controller.listConnections(context.workspace.id, context.workspace.folder, wsStorage, input.refresh === true);
         if (input.refresh === true) notifyWorkspace(context.workspace.id);
         if (list.length === 0) {
-          return "No database connections found in this workspace. Ask the user to add one in the Sequel tab (supports PostgreSQL, MySQL, MariaDB, SQLite, ClickHouse, DuckDB, LibSQL/Turso, and SQL Server).";
+          return "No database connections found in this workspace. Call db_add_connection with what you know of the database (host, port, database, username, TLS mode; never a password) to publish an Add database card, where the user types the password and saves it.";
         }
         const lines = [`Database connections in ${context.workspace.name} (${list.length}):`];
         for (const c of list) {
@@ -214,6 +235,47 @@ const host: CanvasHost<SequelCanvasItemData> = {
           );
         }
         return lines.join("\n");
+      },
+    },
+
+    db_add_connection: {
+      description:
+        "Have the user add a database connection: publishes an Add database card on the canvas, filled in with what you pass, where the user types the password or token, tests the connection and saves it. You hear the new connection's id once it's saved. Never pass or ask in chat for a password or token. For a server that needs a password, pass host, port, database and username rather than url, so the card has a Password field.",
+      input: {
+        type: "object",
+        properties: {
+          dialect: { type: "string", enum: [...VALID_DIALECTS], description: "Database type; optional when url or filePath implies it." },
+          name: { type: "string", description: "Name the connection is listed under, such as \"staging\"." },
+          host: { type: "string", description: "Server host name or IP address." },
+          port: { type: "number", description: "Server port; the dialect's default when left out." },
+          database: { type: "string", description: "Database name." },
+          username: { type: "string", description: "User to sign in as." },
+          tls: {
+            type: "string",
+            enum: ["disable", "prefer", "require"],
+            description:
+              "PostgreSQL, MySQL, MariaDB and SQL Server. \"require\" for a server that refuses connections without TLS, such as AWS RDS with rds.force_ssl. Leave out for the driver's default: none for PostgreSQL, TLS when offered for the others.",
+          },
+          url: {
+            type: "string",
+            description:
+              "Connection URL, for a database that needs no password or for LibSQL/Turso (the user types the token). A URL with a password or token in it is refused.",
+          },
+          filePath: { type: "string", description: "SQLite or DuckDB file, absolute or relative to the workspace folder." },
+          readOnly: { type: "boolean", description: "Ticks Read-only on the card, such as for a shared or production database." },
+          reason: { type: "string", description: "One sentence for the user: which database this is and where its details came from." },
+        },
+      },
+      async run(rawInput, context) {
+        const input = (rawInput ?? {}) as Record<string, unknown>;
+        const { draft, name } = draftConnection(connectionInputOf(input), context.workspace.folder);
+        const reason = asOptionalString(input.reason)?.trim();
+        context.publish({
+          type: "connection",
+          title: `Add database · ${name}`,
+          data: { kind: "connection", draft, ...(reason ? { reason } : {}), createdAt: Date.now() },
+        });
+        return `Published an Add database card for ${name} (${DIALECT_META[draft.dialect].label}). The user ${whatTheUserDoesOn(draft)}; you hear the connection's id once it's saved.`;
       },
     },
 
@@ -409,6 +471,18 @@ const host: CanvasHost<SequelCanvasItemData> = {
       }
       case "sync-proposal":
         return showOutcomeAndTellAgent(context, wsStorage, proposalIdOf(item), false);
+      case "test-new-connection":
+        connectionCardOf(item);
+        return controller.testUnsavedConnection(context.workspace.folder, connectionInputOf(action));
+      case "add-connection": {
+        const card = connectionCardOf(item);
+        if (card.saved) throw new Error(`${card.saved.name} is saved already.`);
+        const saved = await controller.addManualConnection(context.workspace.id, context.workspace.folder, wsStorage, connectionInputOf(action));
+        notifyWorkspace(context.workspace.id);
+        context.change(item.id, { data: { ...card, saved: saved.connection } });
+        await context.prompt(summarizeSavedConnectionForAgent(saved), { afterTurn: true });
+        return saved;
+      }
       case "ask-agent": {
         const text = typeof action.text === "string" ? action.text.trim() : "";
         if (!text) throw new Error("Message is empty.");

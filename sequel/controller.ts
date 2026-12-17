@@ -7,8 +7,11 @@ import {
   DIALECT_META,
   inferDialectFromTarget,
   proposalIsOpen,
+  takesTlsMode,
   toPublicConnection,
+  urlCarriesSecrets,
   urlWithoutSecrets,
+  type ConnectionDraft,
   type ConnectionPublic,
   type ConnectionSecret,
   type DbDialect,
@@ -19,6 +22,7 @@ import {
   type SavedConnection,
   type SchemaInfo,
   type SequelTabState,
+  type TlsMode,
 } from "./model.ts";
 import { describeError } from "./connection-errors.ts";
 import { analyzeSql } from "./sql-guard.ts";
@@ -51,7 +55,7 @@ export interface AddConnectionInput {
   username?: string;
   password?: string;
   authToken?: string;
-  tls?: "disable" | "prefer" | "require";
+  tls?: TlsMode;
   readOnly?: boolean;
 }
 
@@ -133,6 +137,41 @@ function connectionFromInput(input: AddConnectionInput, id: string, workspaceFol
   };
 }
 
+/**
+ * The card an agent publishes to have the user add `input`: checked as Save checks it, with the name Save gives it. A
+ * password or token in its URL is refused rather than shown on the card.
+ */
+export function draftConnection(input: AddConnectionInput, workspaceFolder: string): { draft: ConnectionDraft; name: string } {
+  if (input.password || input.authToken) {
+    throw new Error("Leave the password or token out: the user types it on the card.");
+  }
+  if (input.url && urlCarriesSecrets(input.url)) {
+    throw new Error(
+      "Leave the password or token out of the URL: pass host, port, database and username instead, and the user types the password on the card.",
+    );
+  }
+  if (input.url?.trim() && input.host?.trim()) {
+    throw new Error("Pass either url or host, not both: the card shows one or the other.");
+  }
+  const checked = connectionFromInput(input, "draft", workspaceFolder);
+  if (checked.dialect === "libsql" && !checked.url) {
+    throw new Error("Pass url for LibSQL / Turso, such as libsql://my-db-my-org.turso.io: the card has no host field for it.");
+  }
+  const draft: ConnectionDraft = {
+    dialect: checked.dialect,
+    ...(input.name?.trim() ? { name: input.name.trim() } : {}),
+    ...(checked.url ? { url: checked.url } : {}),
+    ...(checked.filePath ? { filePath: checked.filePath } : {}),
+    ...(checked.host ? { host: checked.host } : {}),
+    ...(checked.port !== undefined ? { port: checked.port } : {}),
+    ...(checked.database ? { database: checked.database } : {}),
+    ...(checked.username ? { username: checked.username } : {}),
+    ...(checked.tls && takesTlsMode(checked.dialect) ? { tls: checked.tls } : {}),
+    ...(checked.readOnly ? { readOnly: true } : {}),
+  };
+  return { draft, name: checked.name };
+}
+
 /** Whether both reach one database as one user, whatever password or token they sign in with. */
 function sameDatabaseAndUser(a: ConnectionSecret, b: ConnectionSecret): boolean {
   if (a.dialect !== b.dialect) return false;
@@ -141,8 +180,10 @@ function sameDatabaseAndUser(a: ConnectionSecret, b: ConnectionSecret): boolean 
   return a.host === b.host && a.port === b.port && a.database === b.database && a.username === b.username;
 }
 
-function sameSignIn(a: ConnectionSecret, b: ConnectionSecret): boolean {
-  return a.url === b.url && a.password === b.password && a.authToken === b.authToken;
+/** A typed connection that leaves TLS at the default keeps the listed one's mode. */
+function sameSignIn(listed: ConnectionSecret, typed: ConnectionSecret): boolean {
+  const sameTls = typed.tls === undefined || listed.tls === typed.tls;
+  return listed.url === typed.url && listed.password === typed.password && listed.authToken === typed.authToken && sameTls;
 }
 
 /** The proposal with a new outcome; its agent hears again only when the outcome is a different one. */
@@ -270,7 +311,7 @@ export class SequelController {
     const all = this.allSecrets(workspaceId, workspaceFolder, storage);
     if (all.length === 0) {
       throw new Error(
-        "No database connections found in this workspace. Add a connection in the Sequel tab or place a .sqlite file, .env DATABASE_URL, or docker-compose.yml in the workspace.",
+        "No database connections found in this workspace. Add one in the Sequel tab or with db_add_connection, or place a .sqlite file, .env DATABASE_URL, or docker-compose.yml in the workspace.",
       );
     }
     if (connectionIdOrName?.trim()) {
@@ -388,7 +429,7 @@ export class SequelController {
     const secrets = this.readSecrets(storage);
     const outdated = secrets.manualConnections.find((conn) => sameDatabaseAndUser(conn, typed));
     if (!outdated) return null;
-    const resigned: ConnectionSecret = { ...outdated, url: typed.url, password: typed.password, authToken: typed.authToken };
+    const resigned: ConnectionSecret = { ...outdated, url: typed.url, password: typed.password, authToken: typed.authToken, tls: typed.tls ?? outdated.tls };
     secrets.manualConnections = secrets.manualConnections.map((conn) => (conn === outdated ? resigned : conn));
     this.writeSecrets(storage, secrets);
     await this.closeConnection(workspaceId, outdated);
@@ -790,6 +831,17 @@ export function summarizeProposalForAgent(proposal: MutationProposal): string {
   for (const c of proposal.caveats) lines.push(`- Note: ${c}`);
   lines.push("Waiting for the user to click Apply or Reject on the canvas card. Nothing has been committed yet.");
   return lines.join("\n");
+}
+
+export function summarizeSavedConnectionForAgent(saved: SavedConnection): string {
+  const { connection } = saved;
+  const what = `**${connection.name}** [id=${connection.id}] · ${DIALECT_META[connection.dialect].label} · ${connection.redactedTarget}${connection.readOnly ? " · READ-ONLY" : ""}`;
+  const how = saved.alreadyListed
+    ? saved.signInUpdated
+      ? "It was already listed, and now signs in with what the user typed."
+      : "It was already listed."
+    : "It is saved in this workspace.";
+  return `The user added the database connection ${what} from your Add database card. ${how} Pass connection="${connection.id}" to db_schema, db_query, db_explain or db_propose.`;
 }
 
 export function summarizeProposalOutcomeForAgent(proposal: MutationProposal): string {

@@ -1,5 +1,13 @@
 import { useState, type KeyboardEvent } from "react";
-import { DIALECT_META, inferDialectFromTarget, type DbDialect, type SavedConnection } from "../sequel/model.ts";
+import {
+  DIALECT_META,
+  inferDialectFromTarget,
+  takesTlsMode,
+  type ConnectionDraft,
+  type DbDialect,
+  type SavedConnection,
+  type TlsMode,
+} from "../sequel/model.ts";
 import { errorText, sendAction } from "./bridge.ts";
 import { TextWithCode } from "./TextWithCode.tsx";
 
@@ -7,14 +15,24 @@ const ALL_DIALECTS: DbDialect[] = ["postgres", "mysql", "mariadb", "sqlite", "cl
 
 type TargetMode = "url" | "host";
 
+const TLS_CHOICES: { value: TlsMode | ""; label: string }[] = [
+  { value: "", label: "TLS: default" },
+  { value: "disable", label: "TLS: off" },
+  { value: "prefer", label: "TLS: if offered" },
+  { value: "require", label: "TLS: required" },
+];
+
 interface FormStatus {
   tone: "busy" | "ok" | "error";
   text: string;
 }
 
 interface AddDatabaseFormProps {
-  onSaved(saved: SavedConnection): void;
-  onClose(): void;
+  /** What the form starts filled in with, such as an agent's draft on its card. */
+  initial?: ConnectionDraft;
+  onSaved?(saved: SavedConnection): void;
+  /** Without it the form offers no Cancel, as on a card. */
+  onClose?(): void;
 }
 
 function isFileDialect(dialect: DbDialect): boolean {
@@ -34,20 +52,22 @@ function defaultPortOf(dialect: DbDialect): string {
   return port ? String(port) : "";
 }
 
-export function AddDatabaseForm({ onSaved, onClose }: AddDatabaseFormProps) {
-  const [dialect, setDialect] = useState<DbDialect>("postgres");
-  const [mode, setMode] = useState<TargetMode>("url");
-  const [name, setName] = useState("");
-  const [url, setUrl] = useState("");
-  const [filePath, setFilePath] = useState("");
-  const [host, setHost] = useState("localhost");
-  const [port, setPort] = useState(defaultPortOf("postgres"));
-  const [database, setDatabase] = useState("");
-  const [user, setUser] = useState("");
+export function AddDatabaseForm({ initial, onSaved, onClose }: AddDatabaseFormProps) {
+  const [dialect, setDialect] = useState<DbDialect>(initial?.dialect ?? "postgres");
+  const [mode, setMode] = useState<TargetMode>(initial?.host ? "host" : "url");
+  const [name, setName] = useState(initial?.name ?? "");
+  const [url, setUrl] = useState(initial?.url ?? "");
+  const [filePath, setFilePath] = useState(initial?.filePath ?? "");
+  const [host, setHost] = useState(initial?.host ?? "localhost");
+  const [port, setPort] = useState(initial?.port ? String(initial.port) : defaultPortOf(initial?.dialect ?? "postgres"));
+  const [database, setDatabase] = useState(initial?.database ?? "");
+  const [user, setUser] = useState(initial?.username ?? "");
   const [password, setPassword] = useState("");
   const [token, setToken] = useState("");
-  const [readOnly, setReadOnly] = useState(false);
+  const [tls, setTls] = useState<TlsMode | "">(initial?.tls ?? "");
+  const [readOnly, setReadOnly] = useState(initial?.readOnly ?? false);
   const [status, setStatus] = useState<FormStatus | null>(null);
+  const focusesFirstField = !initial;
 
   const usesHost = reachableByHost(dialect) && mode === "host";
   const busy = status?.tone === "busy";
@@ -89,6 +109,7 @@ export function AddDatabaseForm({ onSaved, onClose }: AddDatabaseFormProps) {
           }
         : { url: url.trim() }),
     ...(dialect === "libsql" && token.trim() ? { authToken: token.trim() } : {}),
+    ...(takesTlsMode(dialect) && tls ? { tls } : {}),
     readOnly,
   });
 
@@ -105,14 +126,16 @@ export function AddDatabaseForm({ onSaved, onClose }: AddDatabaseFormProps) {
   const save = async () => {
     setStatus({ tone: "busy", text: "Saving…" });
     try {
-      onSaved(await sendAction<SavedConnection>({ type: "add-connection", ...connectionInput() }));
+      const saved = await sendAction<SavedConnection>({ type: "add-connection", ...connectionInput() });
+      setStatus({ tone: "ok", text: `Saved ${saved.connection.name}.` });
+      onSaved?.(saved);
     } catch (err) {
       setStatus({ tone: "error", text: errorText(err) });
     }
   };
 
   const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (event.key === "Escape") {
+    if (event.key === "Escape" && onClose) {
       event.preventDefault();
       onClose();
     } else if (event.key === "Enter" && event.target instanceof HTMLInputElement && event.target.type !== "checkbox" && !busy) {
@@ -146,6 +169,15 @@ export function AddDatabaseForm({ onSaved, onClose }: AddDatabaseFormProps) {
             </button>
           </div>
         )}
+        {takesTlsMode(dialect) && (
+          <select className="conn-select" value={tls} onChange={(e) => edit(setTls, e.target.value as TlsMode | "")} aria-label="TLS">
+            {TLS_CHOICES.map((choice) => (
+              <option key={choice.value} value={choice.value}>
+                {choice.label}
+              </option>
+            ))}
+          </select>
+        )}
         <input type="text" className="inline-input" placeholder="Name (optional)" value={name} onChange={(e) => setName(e.target.value)} />
         <label className="inline-check">
           <input type="checkbox" checked={readOnly} onChange={(e) => setReadOnly(e.target.checked)} />
@@ -162,11 +194,11 @@ export function AddDatabaseForm({ onSaved, onClose }: AddDatabaseFormProps) {
             value={filePath}
             onChange={(e) => edit(setFilePath, e.target.value)}
             aria-label="File path"
-            autoFocus
+            autoFocus={focusesFirstField}
           />
         ) : usesHost ? (
           <>
-            <input type="text" className="inline-input mono" placeholder="Host" value={host} onChange={(e) => edit(setHost, e.target.value)} aria-label="Host" autoFocus />
+            <input type="text" className="inline-input mono" placeholder="Host" value={host} onChange={(e) => edit(setHost, e.target.value)} aria-label="Host" autoFocus={focusesFirstField} />
             <input type="text" className="inline-input-sm mono" placeholder="Port" value={port} onChange={(e) => edit(setPort, e.target.value)} aria-label="Port" />
             <input type="text" className="inline-input mono" placeholder="Database" value={database} onChange={(e) => edit(setDatabase, e.target.value)} aria-label="Database" />
             <input type="text" className="inline-input mono" placeholder="User" value={user} onChange={(e) => edit(setUser, e.target.value)} aria-label="User" />
@@ -180,7 +212,7 @@ export function AddDatabaseForm({ onSaved, onClose }: AddDatabaseFormProps) {
             value={url}
             onChange={(e) => editUrl(e.target.value)}
             aria-label="Connection URL"
-            autoFocus
+            autoFocus={focusesFirstField}
           />
         )}
         {dialect === "libsql" && (
@@ -195,9 +227,11 @@ export function AddDatabaseForm({ onSaved, onClose }: AddDatabaseFormProps) {
         <button type="button" className="btn-primary btn-xs" disabled={busy} onClick={() => void save()}>
           Save
         </button>
-        <button type="button" className="btn-ghost btn-xs" onClick={onClose}>
-          Cancel
-        </button>
+        {onClose && (
+          <button type="button" className="btn-ghost btn-xs" onClick={onClose}>
+            Cancel
+          </button>
+        )}
         {status && (
           <span className={`add-conn-status ${status.tone}`} role="status">
             <TextWithCode text={status.text} />

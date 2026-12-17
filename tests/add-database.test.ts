@@ -196,6 +196,33 @@ describe("adding a database in the Sequel tab", () => {
     expect(signIn().url).toBe("postgres://app:right@127.0.0.1:1/shop");
   });
 
+  test("saving a server again with TLS required updates that entry's TLS mode and closes what it opened without TLS", async () => {
+    const server = { dialect: "postgres", host: "127.0.0.1", port: 1, database: "shop", username: "app", password: "right" } as const;
+    const { saved, again, manual, postgresPools, signIn } = await saveThenCorrect("ws-resign-tls", server, { ...server, tls: "require" });
+
+    expect(again).toMatchObject({ alreadyListed: true, signInUpdated: true, connection: { id: saved.connection.id } });
+    expect(manual).toHaveLength(1);
+    expect(postgresPools.size).toBe(0);
+    expect(signIn().tls).toBe("require");
+  });
+
+  test("a new password saved with TLS left at the default keeps the server's TLS mode", async () => {
+    const server = { dialect: "postgres", host: "127.0.0.1", port: 1, database: "shop", username: "app" } as const;
+    const { saved, again, manual, signIn } = await saveThenCorrect("ws-resign-keeps-tls", { ...server, password: "old", tls: "require" }, { ...server, password: "new" });
+
+    expect(again).toMatchObject({ alreadyListed: true, signInUpdated: true, connection: { id: saved.connection.id } });
+    expect(manual).toHaveLength(1);
+    expect(signIn()).toMatchObject({ password: "new", tls: "require" });
+  });
+
+  test("saving a server again with TLS left at the default selects it as it is", async () => {
+    const server = { dialect: "postgres", host: "127.0.0.1", port: 1, database: "shop", username: "app", password: "right" } as const;
+    const { saved, again, signIn } = await saveThenCorrect("ws-reselect-keeps-tls", { ...server, tls: "require" }, server);
+
+    expect(again).toMatchObject({ alreadyListed: true, signInUpdated: false, connection: { id: saved.connection.id } });
+    expect(signIn().tls).toBe("require");
+  });
+
   test("another user on a saved server is saved as an entry of its own", async () => {
     const server = { dialect: "postgres", host: "127.0.0.1", port: 1, database: "shop" } as const;
     const { again, manual } = await saveThenCorrect("ws-resign-user", { ...server, username: "app" }, { ...server, username: "admin" });

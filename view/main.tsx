@@ -15,6 +15,7 @@ import {
 } from "../sequel/model.ts";
 import { AddDatabaseForm } from "./AddDatabaseForm.tsx";
 import { bridge, errorText, sendAction } from "./bridge.ts";
+import { ConnectionCard } from "./ConnectionCard.tsx";
 import { COMPOSER_HINT } from "./composer-hint.ts";
 import { DataGrid } from "./DataGrid.tsx";
 import { ErGraph } from "./ErGraph.tsx";
@@ -741,6 +742,8 @@ function CanvasItemApp() {
           <ExplainTree plan={data.plan} sql={data.sql} onAskAgent={(t) => void askAgent(t)} />
         </div>
       )}
+
+      {data.kind === "connection" && <ConnectionCard data={data} />}
 
       {data.kind === "proposal" && (
         <div className="canvas-item-body pad-md">

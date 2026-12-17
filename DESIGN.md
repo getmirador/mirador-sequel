@@ -31,8 +31,8 @@ Workspace Databases (SQLite / DuckDB / PostgreSQL / MySQL / MariaDB / ClickHouse
         ▼
   Sequel Controller & Host Wiring (sequel/controller.ts, host.ts)
   - workspaceTab: connection bar, schema explorer, SQL editor, Data Grid, ER Graph, EXPLAIN Tree, Proposals
-  - 4 canvas item types: query, schema, explain, proposal (Apply / Reject live actions)
-  - 5 on-demand MCP tools: db_connections, db_schema, db_query, db_explain, db_propose + guide.md
+  - 5 canvas item types: query, schema, explain, proposal (Apply / Reject live actions), connection (an agent's Add database draft; the user types the password and saves)
+  - 6 on-demand MCP tools: db_connections, db_add_connection, db_schema, db_query, db_explain, db_propose + guide.md
         │
         ▼
   React 19 Canvas View (view/)
