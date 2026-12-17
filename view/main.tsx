@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import type { PluginItem } from "../mirador/api.ts";
 import {
@@ -23,11 +23,14 @@ import { ErGraph } from "./ErGraph.tsx";
 import { ExplainTree } from "./ExplainTree.tsx";
 import { ProposalCard } from "./ProposalCard.tsx";
 import { RejectAllOpen } from "./RejectAllOpen.tsx";
+import { DEFAULT_PANE_SIZES, PANE_BOUNDS, SPLITTER_TRACK_PX } from "./pane-sizes.ts";
+import { Splitter } from "./Splitter.tsx";
 import { SqlCaption } from "./SqlCaption.tsx";
 import type { SqlEditorHandle } from "./SqlEditor.tsx";
 import { tableKeyOf } from "./table-keys.ts";
 import { TextWithCode } from "./TextWithCode.tsx";
 import { useConnectionDraft } from "./useConnectionDraft.ts";
+import { usePaneSizes } from "./usePaneSizes.ts";
 import viewStyles from "./view.css" with { type: "text" };
 
 const SqlEditor = lazy(() => import("./SqlEditor.tsx").then((module) => ({ default: module.SqlEditor })));
@@ -50,6 +53,11 @@ function WorkspaceTabApp() {
   const [schemaDrawerOpen, setSchemaDrawerOpen] = useState(false);
   const schemaFilterInput = useRef<HTMLInputElement>(null);
   const schemaDrawerToggle = useRef<HTMLButtonElement>(null);
+  const workbenchBodyRef = useRef<HTMLDivElement>(null);
+  const schemaSidebarRef = useRef<HTMLElement>(null);
+  const queryWorkspaceRef = useRef<HTMLDivElement>(null);
+  const sqlEditorWrapRef = useRef<HTMLDivElement>(null);
+  const { sizes: paneSizes, setPaneSize } = usePaneSizes(state?.paneSizes);
 
   useEffect(() => {
     if (schemaDrawerOpen) schemaFilterInput.current?.focus();
@@ -332,9 +340,14 @@ function WorkspaceTabApp() {
         </div>
       )}
 
-      <div className="workbench-body">
+      <div
+        ref={workbenchBodyRef}
+        className="workbench-body"
+        style={{ "--sidebar-width": `${paneSizes.sidebarWidth}px` } as CSSProperties}
+      >
         {schemaDrawerOpen && <div className="drawer-backdrop" onClick={closeSchemaDrawer} />}
         <aside
+          ref={schemaSidebarRef}
           id="schema-sidebar"
           className={`schema-sidebar ${schemaDrawerOpen ? "open" : ""}`}
           onKeyDown={(event) => {
@@ -457,6 +470,19 @@ function WorkspaceTabApp() {
           )}
         </aside>
 
+        <Splitter
+          axis="columns"
+          size={paneSizes.sidebarWidth}
+          defaultSize={DEFAULT_PANE_SIZES.sidebarWidth}
+          bounds={PANE_BOUNDS.sidebarWidth}
+          measureRoom={() => (workbenchBodyRef.current?.getBoundingClientRect().width ?? 0) - SPLITTER_TRACK_PX}
+          measurePane={() => schemaSidebarRef.current?.getBoundingClientRect().width ?? paneSizes.sidebarWidth}
+          onDrag={(next) => workbenchBodyRef.current?.style.setProperty("--sidebar-width", `${next}px`)}
+          onChange={(next) => setPaneSize("sidebarWidth", next)}
+          label="Resize schema sidebar"
+          className="sidebar-splitter"
+        />
+
         {/* Main Panel */}
         <main className="workbench-main">
           {!activeConn ? (
@@ -483,8 +509,13 @@ function WorkspaceTabApp() {
             </div>
           ) : (
             <>
-              <div className="query-workspace" hidden={activeTab !== "query"}>
-                <div className="sql-editor-wrap">
+              <div
+                ref={queryWorkspaceRef}
+                className="query-workspace"
+                style={{ "--sql-editor-height": `${paneSizes.sqlEditorHeight}px` } as CSSProperties}
+                hidden={activeTab !== "query"}
+              >
+                <div ref={sqlEditorWrapRef} className="sql-editor-wrap">
                   <Suspense fallback={<div className="sql-editor" />}>
                     <SqlEditor
                       handle={sqlEditor}
@@ -544,14 +575,36 @@ function WorkspaceTabApp() {
                   </div>
                 </div>
 
-                {state.lastQuery ? (
-                  <>
-                    <SqlCaption dialect={activeConn.dialect} connectionName={activeConn.name} sql={state.lastQuery.sql} />
-                    <DataGrid result={state.lastQuery.result} sql={state.lastQuery.sql} onAskAgent={(text) => void putInComposer(text)} asksInComposer />
-                  </>
-                ) : (
-                  <div className="empty-card">Click a table on the left to preview it, or write SQL and press ⌘↵ to run it read-only.</div>
-                )}
+                <Splitter
+                  axis="rows"
+                  size={paneSizes.sqlEditorHeight}
+                  defaultSize={DEFAULT_PANE_SIZES.sqlEditorHeight}
+                  bounds={PANE_BOUNDS.sqlEditorHeight}
+                  measureRoom={() => (queryWorkspaceRef.current?.getBoundingClientRect().height ?? 0) - SPLITTER_TRACK_PX}
+                  measurePane={() => sqlEditorWrapRef.current?.getBoundingClientRect().height ?? paneSizes.sqlEditorHeight}
+                  onDrag={(next) => queryWorkspaceRef.current?.style.setProperty("--sql-editor-height", `${next}px`)}
+                  onChange={(next) => setPaneSize("sqlEditorHeight", next)}
+                  label="Resize SQL editor"
+                  className="sql-splitter"
+                />
+
+                <div className="query-results">
+                  {state.lastQuery ? (
+                    <>
+                      <SqlCaption dialect={activeConn.dialect} connectionName={activeConn.name} sql={state.lastQuery.sql} />
+                      <DataGrid
+                        result={state.lastQuery.result}
+                        sql={state.lastQuery.sql}
+                        onAskAgent={(text) => void putInComposer(text)}
+                        asksInComposer
+                        inspectorHeight={paneSizes.inspectorHeight}
+                        onInspectorHeightChange={(next) => setPaneSize("inspectorHeight", next)}
+                      />
+                    </>
+                  ) : (
+                    <div className="empty-card">Click a table on the left to preview it, or write SQL and press ⌘↵ to run it read-only.</div>
+                  )}
+                </div>
               </div>
               {activeTab === "er" ? (
                 state.schema ? (

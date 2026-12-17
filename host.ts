@@ -22,6 +22,7 @@ import {
   DIALECT_META,
   formatSchemaForPrompt,
   proposalIsOpen,
+  sanitizePaneSizes,
   secretTypedOnCard,
   type DbDialect,
   type MutationProposal,
@@ -496,7 +497,7 @@ const host: CanvasHost<SequelCanvasItemData> = {
 
   workspaceTab: {
     state(context: WorkspaceTabContext) {
-      return controller.tabState(context.workspace.id, context.workspace.name, context.workspace.folder, context.storage);
+      return controller.tabState(context.workspace.id, context.workspace.name, context.workspace.folder, context.storage, context.sharedStorage);
     },
 
     async action(rawAction: unknown, context: WorkspaceTabContext) {
@@ -610,6 +611,10 @@ const host: CanvasHost<SequelCanvasItemData> = {
         case "save-draft": {
           controller.saveDraft(context.storage, String(action.connectionId ?? ""), String(action.sql ?? ""));
           return { ok: true };
+        }
+        case "save-pane-sizes": {
+          const paneSizes = controller.savePaneSizes(context.sharedStorage, sanitizePaneSizes(action.paneSizes));
+          return { paneSizes };
         }
         case "format-schema-prompt": {
           const { connection, schema } = await controller.introspectSchema(wsId, wsFolder, context.storage, {

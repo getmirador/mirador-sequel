@@ -9,6 +9,7 @@ import {
   inferDialectFromTarget,
   isAlwaysReadOnly,
   proposalIsOpen,
+  sanitizePaneSizes,
   takesTlsMode,
   toPublicConnection,
   urlCarriesSecrets,
@@ -19,6 +20,7 @@ import {
   type DbDialect,
   type ExplainPlan,
   type MutationProposal,
+  type PaneSizes,
   type QueryHistoryEntry,
   type QueryResult,
   type SavedConnection,
@@ -32,6 +34,7 @@ import { analyzeSql } from "./sql-guard.ts";
 const STATE_KEY = "sequel:workspace-state:v1";
 const SECRETS_KEY = "sequel:workspace-secrets:v1";
 const DRAFTS_KEY = "sequel:drafts:v1";
+const PANE_SIZES_KEY = "sequel:pane-sizes:v1";
 const MAX_HISTORY = 30;
 const MAX_RESOLVED_PROPOSALS = 25;
 
@@ -338,7 +341,13 @@ export class SequelController {
     return active ?? all[0]!;
   }
 
-  tabState(workspaceId: string, workspaceName: string, workspaceFolder: string, storage: CanvasPluginStorage): SequelTabState {
+  tabState(
+    workspaceId: string,
+    workspaceName: string,
+    workspaceFolder: string,
+    storage: CanvasPluginStorage,
+    sharedStorage: CanvasPluginStorage = storage,
+  ): SequelTabState {
     const meta = this.readMeta(storage);
     const connections = this.listConnections(workspaceId, workspaceFolder, storage);
     const activeId =
@@ -359,6 +368,7 @@ export class SequelController {
       proposals: meta.proposals,
       history: meta.history,
       drafts: this.readDrafts(storage),
+      paneSizes: this.readPaneSizes(sharedStorage),
     };
   }
 
@@ -369,6 +379,16 @@ export class SequelController {
 
   saveDraft(storage: CanvasPluginStorage, connectionId: string, sql: string) {
     storage.set(DRAFTS_KEY, { ...this.readDrafts(storage), [connectionId]: sql });
+  }
+
+  private readPaneSizes(storage: CanvasPluginStorage): PaneSizes {
+    return sanitizePaneSizes(storage.get(PANE_SIZES_KEY));
+  }
+
+  savePaneSizes(storage: CanvasPluginStorage, update: PaneSizes): PaneSizes {
+    const merged = { ...this.readPaneSizes(storage), ...sanitizePaneSizes(update) };
+    storage.set(PANE_SIZES_KEY, merged);
+    return merged;
   }
 
   /** The key of what the tab shows for a connection, when the tab started the run; runs from the chat leave the tab alone. */

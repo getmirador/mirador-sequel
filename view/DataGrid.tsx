@@ -1,12 +1,16 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState, type CSSProperties } from "react";
 import type { QueryResult } from "../sequel/model.ts";
 import { COMPOSER_HINT } from "./composer-hint.ts";
+import { DEFAULT_PANE_SIZES, PANE_BOUNDS, SPLITTER_TRACK_PX } from "./pane-sizes.ts";
+import { Splitter } from "./Splitter.tsx";
 
 interface DataGridProps {
   result: QueryResult;
   sql?: string;
   onAskAgent?(promptText: string): void;
   asksInComposer?: boolean;
+  inspectorHeight?: number;
+  onInspectorHeightChange?(height: number): void;
 }
 
 interface SelectedCell {
@@ -61,13 +65,29 @@ function toMarkdown(columns: string[], rows: Record<string, unknown>[]): string 
 }
 
 /** Sortable, filterable SQL result grid with JSON cell inspector and CSV/JSON/Markdown export. */
-export function DataGrid({ result, sql, onAskAgent, asksInComposer = false }: DataGridProps) {
+export function DataGrid({
+  result,
+  sql,
+  onAskAgent,
+  asksInComposer = false,
+  inspectorHeight,
+  onInspectorHeightChange,
+}: DataGridProps) {
   const [filter, setFilter] = useState("");
   const [sortCol, setSortCol] = useState<string | null>(null);
   const [sortDir, setSortDir] = useState<"asc" | "desc">("asc");
   const [selectedCell, setSelectedCell] = useState<SelectedCell | null>(null);
   const [pageSize, setPageSize] = useState(150);
   const [copyMsg, setCopyMsg] = useState<string | null>(null);
+  const [ownInspectorHeight, setOwnInspectorHeight] = useState(DEFAULT_PANE_SIZES.inspectorHeight);
+  const gridSplitRef = useRef<HTMLDivElement>(null);
+  const inspectorRef = useRef<HTMLDivElement>(null);
+
+  const shownInspectorHeight = inspectorHeight ?? ownInspectorHeight;
+  const commitInspectorHeight = (next: number) => {
+    setOwnInspectorHeight(next);
+    onInspectorHeightChange?.(next);
+  };
 
   const colNames = useMemo(
     () => (result.columns.length > 0 ? result.columns.map((c) => c.name) : result.rows[0] ? Object.keys(result.rows[0]) : []),
@@ -183,76 +203,97 @@ export function DataGrid({ result, sql, onAskAgent, asksInComposer = false }: Da
       {colNames.length === 0 ? (
         <div className="empty-card">Query returned no columns or rows.</div>
       ) : (
-        <div className="grid-scroll">
-          <table className="data-table">
-            <thead>
-              <tr>
-                <th className="row-num-col">#</th>
-                {colNames.map((col) => {
-                  const meta = result.columns.find((c) => c.name === col);
-                  const arrow = sortCol === col ? (sortDir === "asc" ? " ▲" : " ▼") : "";
-                  return (
-                    <th key={col}>
-                      <button type="button" className="th-btn" onClick={() => toggleSort(col)}>
-                        <span className="mono">{col}</span>
-                        {meta?.type && <span className="col-type">{meta.type}</span>}
-                        {arrow && <span className="sort-ind">{arrow}</span>}
-                      </button>
-                    </th>
-                  );
-                })}
-              </tr>
-            </thead>
-            <tbody>
-              {visibleRows.map((row, idx) => (
-                <tr key={idx}>
-                  <td className="row-num-col mono">{idx + 1}</td>
+        <div
+          ref={gridSplitRef}
+          className={`grid-split ${selectedCell ? "has-inspector" : ""}`}
+          style={{ "--inspector-height": `${shownInspectorHeight}px` } as CSSProperties}
+        >
+          <div className="grid-scroll">
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th className="row-num-col">#</th>
                   {colNames.map((col) => {
-                    const val = row[col];
-                    const isNull = val === null || val === undefined;
-                    const isSelected = selectedCell?.rowIndex === idx && selectedCell?.column === col;
+                    const meta = result.columns.find((c) => c.name === col);
+                    const arrow = sortCol === col ? (sortDir === "asc" ? " ▲" : " ▼") : "";
                     return (
-                      <td
-                        key={col}
-                        className={`mono ${isNull ? "cell-null" : ""} ${typeof val === "number" ? "cell-num" : ""} ${isSelected ? "cell-selected" : ""}`}
-                        onClick={() => setSelectedCell({ rowIndex: idx, column: col, value: val })}
-                        title="Click to inspect full cell value"
-                      >
-                        {formatCellPreview(val)}
-                      </td>
+                      <th key={col}>
+                        <button type="button" className="th-btn" onClick={() => toggleSort(col)}>
+                          <span className="mono">{col}</span>
+                          {meta?.type && <span className="col-type">{meta.type}</span>}
+                          {arrow && <span className="sort-ind">{arrow}</span>}
+                        </button>
+                      </th>
                     );
                   })}
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {visibleRows.map((row, idx) => (
+                  <tr key={idx}>
+                    <td className="row-num-col mono">{idx + 1}</td>
+                    {colNames.map((col) => {
+                      const val = row[col];
+                      const isNull = val === null || val === undefined;
+                      const isSelected = selectedCell?.rowIndex === idx && selectedCell?.column === col;
+                      return (
+                        <td
+                          key={col}
+                          className={`mono ${isNull ? "cell-null" : ""} ${typeof val === "number" ? "cell-num" : ""} ${isSelected ? "cell-selected" : ""}`}
+                          onClick={() => setSelectedCell({ rowIndex: idx, column: col, value: val })}
+                          title="Click to inspect full cell value"
+                        >
+                          {formatCellPreview(val)}
+                        </td>
+                      );
+                    })}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
 
-          {processedRows.length > visibleRows.length && (
-            <div className="grid-more">
-              <button type="button" className="btn-secondary btn-xs" onClick={() => setPageSize((n) => n + 200)}>
-                Show more ({processedRows.length - visibleRows.length} remaining)
-              </button>
-            </div>
-          )}
-        </div>
-      )}
-
-      {selectedCell && (
-        <div className="cell-inspector">
-          <div className="cell-inspector-head">
-            <span className="mono">
-              Row #{selectedCell.rowIndex + 1} · <strong>{selectedCell.column}</strong>
-            </span>
-            <div className="cell-inspector-btns">
-              <button type="button" className="btn-ghost btn-xs" onClick={() => void copyText("cell", formatCellFull(selectedCell.value))}>
-                Copy value
-              </button>
-              <button type="button" className="btn-ghost btn-xs" onClick={() => setSelectedCell(null)}>
-                Close
-              </button>
-            </div>
+            {processedRows.length > visibleRows.length && (
+              <div className="grid-more">
+                <button type="button" className="btn-secondary btn-xs" onClick={() => setPageSize((n) => n + 200)}>
+                  Show more ({processedRows.length - visibleRows.length} remaining)
+                </button>
+              </div>
+            )}
           </div>
-          <pre className="cell-inspector-pre mono">{formatCellFull(selectedCell.value)}</pre>
+
+          {selectedCell && (
+            <>
+              <Splitter
+                axis="rows"
+                growDirection={-1}
+                size={shownInspectorHeight}
+                defaultSize={DEFAULT_PANE_SIZES.inspectorHeight}
+                bounds={PANE_BOUNDS.inspectorHeight}
+                measureRoom={() => (gridSplitRef.current?.getBoundingClientRect().height ?? 0) - SPLITTER_TRACK_PX}
+                measurePane={() => inspectorRef.current?.getBoundingClientRect().height ?? shownInspectorHeight}
+                onDrag={(next) => gridSplitRef.current?.style.setProperty("--inspector-height", `${next}px`)}
+                onChange={commitInspectorHeight}
+                label="Resize cell inspector"
+                className="inspector-splitter"
+              />
+              <div ref={inspectorRef} className="cell-inspector">
+                <div className="cell-inspector-head">
+                  <span className="mono">
+                    Row #{selectedCell.rowIndex + 1} · <strong>{selectedCell.column}</strong>
+                  </span>
+                  <div className="cell-inspector-btns">
+                    <button type="button" className="btn-ghost btn-xs" onClick={() => void copyText("cell", formatCellFull(selectedCell.value))}>
+                      Copy value
+                    </button>
+                    <button type="button" className="btn-ghost btn-xs" onClick={() => setSelectedCell(null)}>
+                      Close
+                    </button>
+                  </div>
+                </div>
+                <pre className="cell-inspector-pre mono">{formatCellFull(selectedCell.value)}</pre>
+              </div>
+            </>
+          )}
         </div>
       )}
     </div>

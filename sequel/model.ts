@@ -332,6 +332,35 @@ export interface SavedConnection {
   signInUpdated: boolean;
 }
 
+/** Remembered pixel sizes of the Sequel tab's resizable panes. */
+export interface PaneSizes {
+  sidebarWidth?: number;
+  sqlEditorHeight?: number;
+  inspectorHeight?: number;
+}
+
+const MIN_STORED_PANE_PX = 60;
+const MAX_STORED_PANE_PX = 2400;
+
+function validPanePx(value: unknown): number | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value)) return undefined;
+  return Math.round(Math.min(MAX_STORED_PANE_PX, Math.max(MIN_STORED_PANE_PX, value)));
+}
+
+/** Keeps only finite pixel sizes for known panes, clamped to safe storage bounds. */
+export function sanitizePaneSizes(raw: unknown): PaneSizes {
+  if (!raw || typeof raw !== "object") return {};
+  const input = raw as Record<string, unknown>;
+  const out: PaneSizes = {};
+  const sidebarWidth = validPanePx(input.sidebarWidth);
+  const sqlEditorHeight = validPanePx(input.sqlEditorHeight);
+  const inspectorHeight = validPanePx(input.inspectorHeight);
+  if (sidebarWidth !== undefined) out.sidebarWidth = sidebarWidth;
+  if (sqlEditorHeight !== undefined) out.sqlEditorHeight = sqlEditorHeight;
+  if (inspectorHeight !== undefined) out.inspectorHeight = inspectorHeight;
+  return out;
+}
+
 export interface SequelTabState {
   workspaceName: string;
   connections: ConnectionPublic[];
@@ -343,6 +372,7 @@ export interface SequelTabState {
   proposals: MutationProposal[];
   history: QueryHistoryEntry[];
   drafts: Record<string, string>;
+  paneSizes: PaneSizes;
 }
 
 export type SequelCanvasItemData =
