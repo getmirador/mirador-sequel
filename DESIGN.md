@@ -30,8 +30,9 @@ Workspace Databases (SQLite / DuckDB / PostgreSQL / MySQL / MariaDB / ClickHouse
   - DiffEngine & ExplainParser: PK-aware before/after row diffs + Postgres/MySQL/SQLite/text plan trees
         │
         ▼
-  Sequel Controller & Host Wiring (sequel/controller.ts, host.ts)
-  - workspaceTab: connection bar, schema explorer, SQL editor, Data Grid, ER Graph, EXPLAIN Tree, Proposals
+  Sequel Controller & Host Wiring (sequel/controller.ts, sequel/transfer.ts, host.ts)
+  - workspaceTab: connection bar, schema & saved-queries sidebar, SQL editor + Save query bar, Data Grid, ER Graph, EXPLAIN Tree, Proposals
+  - workspaceTransfer (Plugin API 39): portable export/import of manual connections (secret-free by default, optional secrets), read-only overrides, and workspace saved queries through Mirador Settings transfer
   - 5 canvas item types: query, schema, explain, proposal (Apply / Reject live actions), connection (an agent's Add database draft; the user types the password and saves)
   - 6 on-demand MCP tools: db_connections, db_add_connection, db_schema, db_query, db_explain, db_propose + guide.md
         │

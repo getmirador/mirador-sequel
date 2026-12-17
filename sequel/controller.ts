@@ -1,6 +1,6 @@
 import { homedir } from "node:os";
-import { basename, join, resolve } from "node:path";
-import type { CanvasPluginStorage } from "../mirador/api.ts";
+import { basename, resolve } from "node:path";
+import type { CanvasPluginStorage, PluginWorkspaceTransferPlan } from "../mirador/api.ts";
 import { discoverWorkspaceConnections } from "./discovery.ts";
 import { AdapterRegistry } from "./drivers/index.ts";
 import { urlSetsKrb5Config } from "./drivers/impala-config.ts";
@@ -24,12 +24,15 @@ import {
   type QueryHistoryEntry,
   type QueryResult,
   type SavedConnection,
+  type SavedQuery,
   type SchemaInfo,
   type SequelTabState,
   type TlsMode,
 } from "./model.ts";
 import { describeError } from "./connection-errors.ts";
 import { analyzeSql } from "./sql-guard.ts";
+import { isMiradorStateFile } from "./state-lock.ts";
+import { applyWorkspaceImport, buildWorkspaceExport, planWorkspaceImport, type WorkspaceTransferSnapshot } from "./transfer.ts";
 
 const STATE_KEY = "sequel:workspace-state:v1";
 const SECRETS_KEY = "sequel:workspace-secrets:v1";
@@ -43,10 +46,19 @@ interface PersistedTabMeta {
   readOnlyOverrides: Record<string, boolean>;
   proposals: MutationProposal[];
   history: QueryHistoryEntry[];
+  savedQueries: SavedQuery[];
 }
 
 interface PersistedSecrets {
   manualConnections: ConnectionSecret[];
+}
+
+export interface SaveQueryInput {
+  id?: string;
+  name: string;
+  sql: string;
+  description?: string;
+  connectionId?: string | null;
 }
 
 export interface AddConnectionInput {
@@ -70,12 +82,8 @@ function emptyMeta(): PersistedTabMeta {
     readOnlyOverrides: {},
     proposals: [],
     history: [],
+    savedQueries: [],
   };
-}
-
-function isMiradorStateFile(filePath: string | undefined): boolean {
-  if (!filePath) return false;
-  return resolve(filePath) === resolve(join(homedir(), ".mirador", "state.sqlite"));
 }
 
 function absoluteFilePath(path: string, workspaceFolder: string): string {
@@ -257,6 +265,7 @@ export class SequelController {
       readOnlyOverrides: s.readOnlyOverrides && typeof s.readOnlyOverrides === "object" ? { ...s.readOnlyOverrides } : {},
       proposals: Array.isArray(s.proposals) ? s.proposals : [],
       history: Array.isArray(s.history) ? s.history : [],
+      savedQueries: Array.isArray(s.savedQueries) ? s.savedQueries : [],
     };
   }
 
@@ -367,9 +376,149 @@ export class SequelController {
       lastExplain: activeId ? (this.lastExplains.get(`${workspaceId}:${activeId}`) ?? null) : null,
       proposals: meta.proposals,
       history: meta.history,
+      savedQueries: meta.savedQueries,
       drafts: this.readDrafts(storage),
       paneSizes: this.readPaneSizes(sharedStorage),
     };
+  }
+
+  listSavedQueries(storage: CanvasPluginStorage): SavedQuery[] {
+    return this.readMeta(storage).savedQueries;
+  }
+
+  saveQuery(workspaceId: string, workspaceFolder: string, storage: CanvasPluginStorage, input: SaveQueryInput): SavedQuery {
+    const name = input.name.trim();
+    if (!name) throw new Error("Enter a name for the saved query.");
+    const sql = input.sql.trim();
+    if (!sql) throw new Error("Enter a SQL query to save.");
+    const description = input.description?.trim() || undefined;
+
+    let linkedConn: ConnectionSecret | undefined;
+    if (typeof input.connectionId === "string" && input.connectionId.trim()) {
+      const targetId = input.connectionId.trim();
+      linkedConn = this.allSecrets(workspaceId, workspaceFolder, storage).find((c) => c.id === targetId);
+      if (!linkedConn) throw new Error(`Database connection "${targetId}" not found.`);
+    }
+
+    const meta = this.readMeta(storage);
+    const now = Date.now();
+    const scopeKey = linkedConn ? linkedConn.id : "";
+    const matchByScope = (q: SavedQuery) =>
+      q.name.trim().toLowerCase() === name.toLowerCase() && (q.connectionId ?? "") === scopeKey;
+
+    if (input.id) {
+      const idx = meta.savedQueries.findIndex((q) => q.id === input.id);
+      if (idx === -1) throw new Error(`Saved query "${input.id}" not found.`);
+      const collision = meta.savedQueries.find((q) => q.id !== input.id && matchByScope(q));
+      if (collision) {
+        throw new Error(`A saved query named "${name}" already exists${linkedConn ? ` for ${linkedConn.name}` : ""}.`);
+      }
+      const prev = meta.savedQueries[idx]!;
+      const updated: SavedQuery = {
+        id: prev.id,
+        name,
+        sql,
+        ...(description ? { description } : {}),
+        ...(linkedConn ? { connectionId: linkedConn.id, connectionName: linkedConn.name, dialect: linkedConn.dialect } : {}),
+        createdAt: prev.createdAt,
+        updatedAt: now,
+      };
+      meta.savedQueries = meta.savedQueries.map((q, i) => (i === idx ? updated : q));
+      this.writeMeta(storage, meta);
+      return updated;
+    }
+
+    const existingIdx = meta.savedQueries.findIndex(matchByScope);
+    if (existingIdx !== -1) {
+      throw new Error(`A saved query named "${name}" already exists${linkedConn ? ` for ${linkedConn.name}` : ""}. Choose another name or edit it to update.`);
+    }
+
+    const created: SavedQuery = {
+      id: uniqueId("sq"),
+      name,
+      sql,
+      ...(description ? { description } : {}),
+      ...(linkedConn ? { connectionId: linkedConn.id, connectionName: linkedConn.name, dialect: linkedConn.dialect } : {}),
+      createdAt: now,
+      updatedAt: now,
+    };
+    meta.savedQueries = [created, ...meta.savedQueries];
+    this.writeMeta(storage, meta);
+    return created;
+  }
+
+  deleteSavedQuery(storage: CanvasPluginStorage, queryId: string): boolean {
+    const meta = this.readMeta(storage);
+    const next = meta.savedQueries.filter((q) => q.id !== queryId);
+    if (next.length === meta.savedQueries.length) return false;
+    meta.savedQueries = next;
+    this.writeMeta(storage, meta);
+    return true;
+  }
+
+  private transferSnapshot(
+    workspaceId: string,
+    workspaceFolder: string,
+    storage: CanvasPluginStorage,
+    includeDiscovered: boolean,
+  ): WorkspaceTransferSnapshot {
+    const meta = this.readMeta(storage);
+    const secrets = this.readSecrets(storage);
+    const discovered = includeDiscovered && workspaceId ? this.discoveredFor(workspaceId, workspaceFolder) : includeDiscovered ? discoverWorkspaceConnections(workspaceFolder) : [];
+    return {
+      workspaceFolder,
+      manualConnections: secrets.manualConnections,
+      discoveredConnections: discovered,
+      readOnlyOverrides: meta.readOnlyOverrides,
+      savedQueries: meta.savedQueries,
+    };
+  }
+
+  exportWorkspaceConfig(
+    workspaceId: string,
+    workspaceFolder: string,
+    storage: CanvasPluginStorage,
+    options: { includeSecrets: boolean },
+  ): Record<string, unknown> | null {
+    const meta = this.readMeta(storage);
+    const secrets = this.readSecrets(storage);
+    const hasOverrides = Object.keys(meta.readOnlyOverrides).length > 0;
+    // Skip filesystem discovery for workspaces that have nothing stored in Sequel.
+    if (secrets.manualConnections.length === 0 && !hasOverrides && meta.savedQueries.length === 0) {
+      return null;
+    }
+    const needsDiscovered = hasOverrides || meta.savedQueries.some((q) => Boolean(q.connectionId));
+    return buildWorkspaceExport(this.transferSnapshot(workspaceId, workspaceFolder, storage, needsDiscovered), options);
+  }
+
+  planImportWorkspaceConfig(
+    workspaceId: string,
+    workspaceFolder: string,
+    storage: CanvasPluginStorage,
+    data: Record<string, unknown>,
+  ): PluginWorkspaceTransferPlan {
+    const needsDiscovered =
+      (typeof data.readOnlyByName === "object" && data.readOnlyByName !== null && Object.keys(data.readOnlyByName).length > 0) ||
+      this.readMeta(storage).savedQueries.some((q) => Boolean(q.connectionId));
+    return planWorkspaceImport(data, this.transferSnapshot(workspaceId, workspaceFolder, storage, needsDiscovered));
+  }
+
+  async importWorkspaceConfig(
+    workspaceId: string,
+    workspaceFolder: string,
+    storage: CanvasPluginStorage,
+    data: Record<string, unknown>,
+  ): Promise<void> {
+    const meta = this.readMeta(storage);
+    const result = applyWorkspaceImport(data, this.transferSnapshot(workspaceId, workspaceFolder, storage, true), uniqueId);
+    this.writeSecrets(storage, { manualConnections: result.manualConnections });
+    meta.readOnlyOverrides = result.readOnlyOverrides;
+    meta.savedQueries = result.savedQueries;
+    this.writeMeta(storage, meta);
+    this.discoveredCache.delete(workspaceId);
+    for (const replaced of result.replacedConnections) {
+      await this.closeConnection(workspaceId, replaced);
+    }
   }
 
   private readDrafts(storage: CanvasPluginStorage): Record<string, string> {
@@ -486,6 +635,13 @@ export class SequelController {
     this.writeSecrets(storage, secrets);
     const meta = this.readMeta(storage);
     if (meta.activeConnectionId === connectionId) meta.activeConnectionId = null;
+    if (meta.savedQueries.some((q) => q.connectionId === connectionId)) {
+      meta.savedQueries = meta.savedQueries.map((q) => {
+        if (q.connectionId !== connectionId) return q;
+        const { connectionId: _removed, ...rest } = q;
+        return rest;
+      });
+    }
     this.writeMeta(storage, meta);
     const { [connectionId]: _, ...otherDrafts } = this.readDrafts(storage);
     storage.set(DRAFTS_KEY, otherDrafts);

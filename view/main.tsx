@@ -10,6 +10,7 @@ import {
   type DbDialect,
   type MutationProposal,
   type SavedConnection,
+  type SavedQuery,
   type SequelCanvasItemData,
   type SequelTabState,
   type TableInfo,
@@ -24,6 +25,7 @@ import { ExplainTree } from "./ExplainTree.tsx";
 import { ProposalCard } from "./ProposalCard.tsx";
 import { RejectAllOpen } from "./RejectAllOpen.tsx";
 import { DEFAULT_PANE_SIZES, PANE_BOUNDS, SPLITTER_TRACK_PX } from "./pane-sizes.ts";
+import { SavedQueriesPanel } from "./SavedQueriesPanel.tsx";
 import { Splitter } from "./Splitter.tsx";
 import { SqlCaption } from "./SqlCaption.tsx";
 import type { SqlEditorHandle } from "./SqlEditor.tsx";
@@ -44,14 +46,26 @@ function WorkspaceTabApp() {
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [infoNotice, setInfoNotice] = useState<string | null>(null);
 
-  // Schema explorer state
+  // Schema & Saved queries sidebar state
+  const [sidebarTab, setSidebarTab] = useState<"schema" | "saved">("schema");
   const [schemaFilter, setSchemaFilter] = useState("");
   const [expandedTables, setExpandedTables] = useState<Record<string, boolean>>({});
   const [checkedTables, setCheckedTables] = useState<string[]>([]);
 
+  // Inline Save query bar state
+  const [saveBarOpen, setSaveBarOpen] = useState(false);
+  const [editingSavedId, setEditingSavedId] = useState<string | null>(null);
+  const [activeSavedId, setActiveSavedId] = useState<string | null>(null);
+  const [saveName, setSaveName] = useState("");
+  const [saveDescription, setSaveDescription] = useState("");
+  const [saveTieToConn, setSaveTieToConn] = useState(true);
+  const [capturedSelectionSql, setCapturedSelectionSql] = useState<string | null>(null);
+  const saveNameInput = useRef<HTMLInputElement>(null);
+
   const [showAddConn, setShowAddConn] = useState(false);
   const [schemaDrawerOpen, setSchemaDrawerOpen] = useState(false);
   const schemaFilterInput = useRef<HTMLInputElement>(null);
+  const savedFilterInput = useRef<HTMLInputElement>(null);
   const schemaDrawerToggle = useRef<HTMLButtonElement>(null);
   const workbenchBodyRef = useRef<HTMLDivElement>(null);
   const schemaSidebarRef = useRef<HTMLElement>(null);
@@ -60,8 +74,14 @@ function WorkspaceTabApp() {
   const { sizes: paneSizes, setPaneSize } = usePaneSizes(state?.paneSizes);
 
   useEffect(() => {
-    if (schemaDrawerOpen) schemaFilterInput.current?.focus();
-  }, [schemaDrawerOpen]);
+    if (!schemaDrawerOpen) return;
+    if (sidebarTab === "saved") savedFilterInput.current?.focus();
+    else schemaFilterInput.current?.focus();
+  }, [schemaDrawerOpen, sidebarTab]);
+
+  useEffect(() => {
+    if (saveBarOpen) saveNameInput.current?.focus();
+  }, [saveBarOpen]);
 
   const closeSchemaDrawer = () => {
     setSchemaDrawerOpen(false);
@@ -76,7 +96,7 @@ function WorkspaceTabApp() {
     () => state?.connections.find((c) => c.id === state.activeConnectionId) ?? state?.connections[0] ?? null,
     [state],
   );
-  const { sql: sqlText, sqlConnectionId, outsideEdit, editSql, replaceSql } = useConnectionDraft(activeConn?.id ?? null, state?.drafts);
+  const { sql: sqlText, sqlConnectionId, outsideEdit, editSql, replaceSql, replaceSqlFor } = useConnectionDraft(activeConn?.id ?? null, state?.drafts);
   const sqlEditor = useRef<SqlEditorHandle | null>(null);
   const [sqlSelected, setSqlSelected] = useState(false);
   const sqlToRun = () => sqlEditor.current?.sqlToRun() ?? sqlText;
@@ -155,6 +175,105 @@ function WorkspaceTabApp() {
     await runAction(
       { type: "propose-mutation", connectionId: activeConn.id, sql: query },
       () => setActiveTab("proposals"),
+    );
+  };
+
+  const targetConnectionForSaved = (query: SavedQuery): string | null => {
+    if (!state) return null;
+    if (query.connectionId && state.connections.some((c) => c.id === query.connectionId)) return query.connectionId;
+    if (query.connectionName) {
+      const lower = query.connectionName.toLowerCase();
+      const byName = state.connections.find((c) => c.name.toLowerCase() === lower);
+      if (byName) return byName.id;
+    }
+    return activeConn?.id ?? null;
+  };
+
+  const handleLoadSavedQuery = async (query: SavedQuery, options: { openEdit?: boolean; runAfter?: boolean } = {}) => {
+    const targetId = targetConnectionForSaved(query);
+    if (!targetId) return;
+    replaceSqlFor(targetId, query.sql);
+    setActiveSavedId(query.id);
+    setActiveTab("query");
+    setSchemaDrawerOpen(false);
+    if (!options.openEdit) {
+      setSaveBarOpen(false);
+      setEditingSavedId(null);
+      setCapturedSelectionSql(null);
+    }
+    if (targetId !== activeConn?.id) {
+      await runAction({ type: "select-connection", connectionId: targetId });
+    }
+    if (options.openEdit) {
+      setEditingSavedId(query.id);
+      setSaveName(query.name);
+      setSaveDescription(query.description ?? "");
+      setSaveTieToConn(Boolean(query.connectionId || query.connectionName));
+      setCapturedSelectionSql(null);
+      setSaveBarOpen(true);
+    }
+    if (options.runAfter) {
+      await runAction({ type: "run-query", connectionId: targetId, sql: query.sql });
+    }
+  };
+
+  const handleDeleteSavedQuery = async (query: SavedQuery) => {
+    await runAction({ type: "delete-saved-query", queryId: query.id }, () => {
+      if (editingSavedId === query.id) {
+        setSaveBarOpen(false);
+        setEditingSavedId(null);
+        setCapturedSelectionSql(null);
+      }
+      if (activeSavedId === query.id) setActiveSavedId(null);
+      setInfoNotice(`Deleted saved query "${query.name}".`);
+    });
+  };
+
+  const handleToggleSaveBar = () => {
+    if (saveBarOpen) {
+      setSaveBarOpen(false);
+      setCapturedSelectionSql(null);
+      setEditingSavedId(null);
+      return;
+    }
+    const sel = sqlSelected ? sqlToRun().trim() : "";
+    setCapturedSelectionSql(sel || null);
+    setEditingSavedId(null);
+    setSaveName("");
+    setSaveDescription("");
+    setSaveTieToConn(true);
+    setSaveBarOpen(true);
+  };
+
+  const handleSubmitSaveQuery = async (asNew = false) => {
+    const sql = (capturedSelectionSql ?? sqlText).trim();
+    if (!sql) {
+      setBannerError("Write a SQL query before saving.");
+      return;
+    }
+    if (!saveName.trim()) {
+      setBannerError("Enter a name for the saved query.");
+      saveNameInput.current?.focus();
+      return;
+    }
+    const idToUpdate = !asNew && editingSavedId ? editingSavedId : undefined;
+    await runAction<{ query: SavedQuery }>(
+      {
+        type: "save-query",
+        ...(idToUpdate ? { id: idToUpdate } : {}),
+        name: saveName.trim(),
+        sql,
+        ...(saveDescription.trim() ? { description: saveDescription.trim() } : {}),
+        connectionId: saveTieToConn && activeConn ? activeConn.id : null,
+      },
+      ({ query }) => {
+        setSaveBarOpen(false);
+        setCapturedSelectionSql(null);
+        setEditingSavedId(null);
+        setActiveSavedId(query.id);
+        setSidebarTab("saved");
+        setInfoNotice(`Saved query "${query.name}".`);
+      },
     );
   };
 
@@ -355,8 +474,28 @@ function WorkspaceTabApp() {
           }}
         >
           <div className="sidebar-head">
-            <strong>Schema</strong>
-            {activeConn && (
+            <div className="seg-group seg-xs sidebar-seg" role="tablist" aria-label="Sidebar views">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={sidebarTab === "schema"}
+                className={sidebarTab === "schema" ? "active" : ""}
+                onClick={() => setSidebarTab("schema")}
+              >
+                Schema
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={sidebarTab === "saved"}
+                className={sidebarTab === "saved" ? "active" : ""}
+                onClick={() => setSidebarTab("saved")}
+              >
+                Saved{state.savedQueries.length > 0 ? ` (${state.savedQueries.length})` : ""}
+              </button>
+            </div>
+            <span className="spacer" />
+            {sidebarTab === "schema" && activeConn && (
               <button
                 type="button"
                 className="btn-ghost btn-xs"
@@ -371,102 +510,119 @@ function WorkspaceTabApp() {
               ✕
             </button>
           </div>
-          <div className="sidebar-search">
-            <input
-              ref={schemaFilterInput}
-              type="text"
-              className="inline-input sidebar-filter"
-              placeholder="Filter tables…"
-              value={schemaFilter}
-              onChange={(e) => setSchemaFilter(e.target.value)}
+          {sidebarTab === "saved" ? (
+            <SavedQueriesPanel
+              queries={state.savedQueries}
+              connections={state.connections}
+              activeConnection={activeConn}
+              activeQueryId={activeSavedId}
+              busy={isBusy}
+              filterInputRef={savedFilterInput}
+              onLoad={(q) => void handleLoadSavedQuery(q)}
+              onRun={(q) => void handleLoadSavedQuery(q, { runAfter: true })}
+              onEdit={(q) => void handleLoadSavedQuery(q, { openEdit: true })}
+              onDelete={(q) => void handleDeleteSavedQuery(q)}
             />
-          </div>
-          <div className="schema-list">
-            {!activeConn ? (
-              <div className="muted-text pad-sm">Add or discover a database to inspect its schema.</div>
-            ) : !state.schema && isBusy ? (
-              <div className="muted-text pad-sm">Loading schema…</div>
-            ) : !state.schema && activeConn.lastError ? (
-              <div className="sidebar-error pad-sm">
-                <p>
-                  <TextWithCode text={activeConn.lastError} />
-                </p>
-                <button type="button" className="btn-secondary btn-xs" onClick={() => void loadSchemaShowingErrorsInSidebar(activeConn.id, true)}>
-                  Try again
-                </button>
+          ) : (
+            <>
+              <div className="sidebar-search">
+                <input
+                  ref={schemaFilterInput}
+                  type="text"
+                  className="inline-input sidebar-filter"
+                  placeholder="Filter tables…"
+                  value={schemaFilter}
+                  onChange={(e) => setSchemaFilter(e.target.value)}
+                />
               </div>
-            ) : !state.schema ? (
-              <div className="muted-text pad-sm">Click ↻ to load schema.</div>
-            ) : filteredTables.length === 0 ? (
-              <div className="muted-text pad-sm">No matching tables.</div>
-            ) : (
-              filteredTables.map((table) => {
-                const key = tableKeyOf(table);
-                const expanded = Boolean(expandedTables[key]);
-                const checked = checkedTables.includes(key);
-                const fkSet = new Set(table.foreignKeys.map((fk) => fk.column));
-                return (
-                  <div key={key} className="schema-item">
-                    <div className="schema-item-row">
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        onChange={() =>
-                          setCheckedTables((prev) => (prev.includes(key) ? prev.filter((picked) => picked !== key) : [...prev, key]))
-                        }
-                        aria-label={`Select ${key}`}
-                      />
-                      <button
-                        type="button"
-                        className="expand-btn"
-                        onClick={() => setExpandedTables((prev) => ({ ...prev, [key]: !prev[key] }))}
-                      >
-                        {expanded ? "▾" : "▸"}
-                      </button>
-                      <button
-                        type="button"
-                        className="table-name-btn mono"
-                        onClick={() => handleBrowseTable(table)}
-                        title="Click to preview top 100 rows"
-                      >
-                        {table.kind === "view" ? "◧ " : ""}
-                        {key}
-                      </button>
-                      {typeof table.rowEstimate === "number" && (
-                        <span className="row-est mono">{table.rowEstimate.toLocaleString()}</span>
-                      )}
-                    </div>
-                    {expanded && (
-                      <div className="schema-cols mono">
-                        {table.columns.map((col) => (
-                          <div key={col.name} className="schema-col-row">
-                            <span className="col-name">
-                              {col.primaryKey ? "🔑 " : fkSet.has(col.name) ? "→ " : ""}
-                              {col.name}
-                            </span>
-                            <span className="muted-text">{col.type}</span>
-                          </div>
-                        ))}
-                      </div>
-                    )}
+              <div className="schema-list">
+                {!activeConn ? (
+                  <div className="muted-text pad-sm">Add or discover a database to inspect its schema.</div>
+                ) : !state.schema && isBusy ? (
+                  <div className="muted-text pad-sm">Loading schema…</div>
+                ) : !state.schema && activeConn.lastError ? (
+                  <div className="sidebar-error pad-sm">
+                    <p>
+                      <TextWithCode text={activeConn.lastError} />
+                    </p>
+                    <button type="button" className="btn-secondary btn-xs" onClick={() => void loadSchemaShowingErrorsInSidebar(activeConn.id, true)}>
+                      Try again
+                    </button>
                   </div>
-                );
-              })
-            )}
-          </div>
-          {activeConn && state.schema && state.schema.tables.length > 0 && (
-            <div className="sidebar-foot">
-              <button
-                type="button"
-                className="btn-secondary btn-xs full-w"
-                onClick={() => void handleSendCheckedSchema()}
-                title={COMPOSER_HINT}
-              >
-                {checkedTables.length === 0
-                  ? "Ask agent about the schema…"
-                  : `Ask agent about ${checkedTables.length} ${checkedTables.length === 1 ? "table" : "tables"}…`}
-              </button>
-            </div>
+                ) : !state.schema ? (
+                  <div className="muted-text pad-sm">Click ↻ to load schema.</div>
+                ) : filteredTables.length === 0 ? (
+                  <div className="muted-text pad-sm">No matching tables.</div>
+                ) : (
+                  filteredTables.map((table) => {
+                    const key = tableKeyOf(table);
+                    const expanded = Boolean(expandedTables[key]);
+                    const checked = checkedTables.includes(key);
+                    const fkSet = new Set(table.foreignKeys.map((fk) => fk.column));
+                    return (
+                      <div key={key} className="schema-item">
+                        <div className="schema-item-row">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() =>
+                              setCheckedTables((prev) => (prev.includes(key) ? prev.filter((picked) => picked !== key) : [...prev, key]))
+                            }
+                            aria-label={`Select ${key}`}
+                          />
+                          <button
+                            type="button"
+                            className="expand-btn"
+                            onClick={() => setExpandedTables((prev) => ({ ...prev, [key]: !prev[key] }))}
+                          >
+                            {expanded ? "▾" : "▸"}
+                          </button>
+                          <button
+                            type="button"
+                            className="table-name-btn mono"
+                            onClick={() => handleBrowseTable(table)}
+                            title="Click to preview top 100 rows"
+                          >
+                            {table.kind === "view" ? "◧ " : ""}
+                            {key}
+                          </button>
+                          {typeof table.rowEstimate === "number" && (
+                            <span className="row-est mono">{table.rowEstimate.toLocaleString()}</span>
+                          )}
+                        </div>
+                        {expanded && (
+                          <div className="schema-cols mono">
+                            {table.columns.map((col) => (
+                              <div key={col.name} className="schema-col-row">
+                                <span className="col-name">
+                                  {col.primaryKey ? "🔑 " : fkSet.has(col.name) ? "→ " : ""}
+                                  {col.name}
+                                </span>
+                                <span className="muted-text">{col.type}</span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+              {activeConn && state.schema && state.schema.tables.length > 0 && (
+                <div className="sidebar-foot">
+                  <button
+                    type="button"
+                    className="btn-secondary btn-xs full-w"
+                    onClick={() => void handleSendCheckedSchema()}
+                    title={COMPOSER_HINT}
+                  >
+                    {checkedTables.length === 0
+                      ? "Ask agent about the schema…"
+                      : `Ask agent about ${checkedTables.length} ${checkedTables.length === 1 ? "table" : "tables"}…`}
+                  </button>
+                </div>
+              )}
+            </>
           )}
         </aside>
 
@@ -552,6 +708,17 @@ function WorkspaceTabApp() {
                     >
                       Dry-run write
                     </button>
+                    <button
+                      type="button"
+                      className={`btn-secondary btn-xs ${saveBarOpen ? "active-btn" : ""}`}
+                      disabled={isBusy}
+                      aria-expanded={saveBarOpen}
+                      aria-label={sqlSelected ? "Save selection" : "Save query"}
+                      onClick={handleToggleSaveBar}
+                      title={sqlSelected ? "Save selected SQL for this workspace" : "Save this query for this workspace"}
+                    >
+                      Save
+                    </button>
 
                     {connectionHistory.length > 0 && (
                       <select
@@ -573,6 +740,77 @@ function WorkspaceTabApp() {
                       </select>
                     )}
                   </div>
+                  {saveBarOpen && (
+                    <div
+                      className="save-query-bar"
+                      onKeyDown={(event) => {
+                        if (event.key === "Escape") {
+                          setSaveBarOpen(false);
+                          setCapturedSelectionSql(null);
+                          setEditingSavedId(null);
+                        } else if (event.key === "Enter" && event.target instanceof HTMLInputElement && event.target.type !== "checkbox") {
+                          event.preventDefault();
+                          if (!isBusy) void handleSubmitSaveQuery(false);
+                        }
+                      }}
+                    >
+                      <input
+                        ref={saveNameInput}
+                        type="text"
+                        className="inline-input save-query-name"
+                        placeholder="Query name"
+                        aria-label="Saved query name"
+                        value={saveName}
+                        onChange={(e) => setSaveName(e.target.value)}
+                      />
+                      <input
+                        type="text"
+                        className="inline-input save-query-desc"
+                        placeholder="Optional note…"
+                        aria-label="Saved query note"
+                        value={saveDescription}
+                        onChange={(e) => setSaveDescription(e.target.value)}
+                      />
+                      <label className="inline-check">
+                        <input
+                          type="checkbox"
+                          checked={saveTieToConn}
+                          onChange={(e) => setSaveTieToConn(e.target.checked)}
+                        />
+                        Tie to {activeConn.name}
+                      </label>
+                      {capturedSelectionSql && <span className="muted-text">Saving selection</span>}
+                      <button
+                        type="button"
+                        className="btn-primary btn-xs"
+                        disabled={isBusy}
+                        onClick={() => void handleSubmitSaveQuery(false)}
+                      >
+                        {editingSavedId ? "Update" : "Save"}
+                      </button>
+                      {editingSavedId && (
+                        <button
+                          type="button"
+                          className="btn-secondary btn-xs"
+                          disabled={isBusy}
+                          onClick={() => void handleSubmitSaveQuery(true)}
+                        >
+                          Save as new
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="btn-ghost btn-xs"
+                        onClick={() => {
+                          setSaveBarOpen(false);
+                          setCapturedSelectionSql(null);
+                          setEditingSavedId(null);
+                        }}
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  )}
                 </div>
 
                 <Splitter

@@ -3,12 +3,12 @@
   "title": "Sequel",
   "icon": "icon.svg",
   "version": "0.1.0",
-  "api": 36,
+  "api": 39,
   "scope": "workspace",
   "defaultWorkspaces": "chosen",
   "guide": "guide.md",
   "tagline": "Multi-DB SQL workbench, interactive ER schema graph, EXPLAIN plan tree, and transactional dry-run diffs.",
-  "description": "Inspect, query, explain, and safely modify databases across PostgreSQL, MySQL, MariaDB, SQLite, ClickHouse, DuckDB, LibSQL/Turso, SQL Server, and Impala (read-only) right beside your agent. Auto-discovers local SQLite/DuckDB files, .env URLs, and docker-compose.yml services while keeping credentials host-only. Includes an interactive ER diagram, sortable data grid with JSON cell inspector, visual EXPLAIN tree, strictly read-only agent tools (db_connections, db_schema, db_query, db_explain), Add database cards the agent fills in for you to finish with the password (db_add_connection), and transactional BEGIN...ROLLBACK dry-run row-diff approvals (db_propose).",
+  "description": "Inspect, query, explain, and safely modify databases across PostgreSQL, MySQL, MariaDB, SQLite, ClickHouse, DuckDB, LibSQL/Turso, SQL Server, and Impala (read-only) right beside your agent. Auto-discovers local SQLite/DuckDB files, .env URLs, and docker-compose.yml services while keeping credentials host-only. Includes workspace saved queries, Mirador Settings export/import of workspace connections and queries, an interactive ER diagram, sortable data grid with JSON cell inspector, visual EXPLAIN tree, strictly read-only agent tools (db_connections, db_schema, db_query, db_explain), Add database cards the agent fills in for you to finish with the password (db_add_connection), and transactional BEGIN...ROLLBACK dry-run row-diff approvals (db_propose).",
   "canvas": {
     "host": "host.ts",
     "view": "dist/view.js"

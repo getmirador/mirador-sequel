@@ -31,9 +31,7 @@ export function useConnectionDraft(connectionId: string | null, savedDrafts: Rec
     setShown({ connectionId, sql: typedDrafts.current[connectionId] ?? savedDrafts[connectionId] ?? "", outsideEdit: null });
   }, [connectionId, savedDrafts]);
 
-  const saveDraft = (next: string) => {
-    const draftOf = shown.connectionId;
-    if (!draftOf) return;
+  const saveDraftFor = (draftOf: string, next: string) => {
     typedDrafts.current[draftOf] = next;
     clearTimeout(saveTimers.current.get(draftOf));
     const save = () => {
@@ -46,14 +44,22 @@ export function useConnectionDraft(connectionId: string | null, savedDrafts: Rec
   /** What was typed in the editor, which already shows it. */
   const editSql = (next: string) => {
     setShown((current) => ({ ...current, sql: next }));
-    saveDraft(next);
+    if (shown.connectionId) saveDraftFor(shown.connectionId, next);
   };
 
   /** SQL from outside the editor, which it then shows. */
   const replaceSql = (next: string) => {
     setShown((current) => ({ ...current, sql: next, outsideEdit: { sql: next } }));
-    saveDraft(next);
+    if (shown.connectionId) saveDraftFor(shown.connectionId, next);
   };
 
-  return { sql: shown.sql, sqlConnectionId: shown.connectionId, outsideEdit: shown.outsideEdit, editSql, replaceSql };
+  /** Sets a connection's SQL from outside the editor, updating immediately if active or when that connection becomes active. */
+  const replaceSqlFor = (targetConnectionId: string, next: string) => {
+    saveDraftFor(targetConnectionId, next);
+    if (shownFor.current === targetConnectionId) {
+      setShown((current) => ({ ...current, sql: next, outsideEdit: { sql: next } }));
+    }
+  };
+
+  return { sql: shown.sql, sqlConnectionId: shown.connectionId, outsideEdit: shown.outsideEdit, editSql, replaceSql, replaceSqlFor };
 }

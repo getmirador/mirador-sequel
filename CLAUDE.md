@@ -1,6 +1,6 @@
 # Sequel for Mirador
 
-Multi-database SQL workbench, interactive ER schema graph, visual EXPLAIN tree, and transactional dry-run mutation diffs for Mirador (plugin API 36: workspace-scoped `workspaceTab`, canvas items, on-demand MCP tools, and `guide.md`).
+Multi-database SQL workbench, interactive ER schema graph, visual EXPLAIN tree, and transactional dry-run mutation diffs for Mirador (plugin API 39: workspace-scoped `workspaceTab`, `workspaceTransfer`, canvas items, on-demand MCP tools, and `guide.md`).
 
 - Bun and strict TypeScript everywhere; imports carry `.ts` / `.tsx` extensions. React 19 for `view/`, bundled into `dist/view.js` by `scripts/build-view.ts`.
 - Uses Bun's native `Bun.SQL` (PostgreSQL, MySQL, MariaDB), native `bun:sqlite` (SQLite), native `fetch` (ClickHouse HTTP JSON, Turso/LibSQL Hrana HTTP), local `duckdb` CLI (DuckDB), lazy pure-JS `tedious` (SQL Server / MSSQL), and pure-JS `hive-driver` inside an isolated Bun worker child process (Impala, read-only; Kerberos uses a relocatable MIT krb5 bundle loaded on demand rather than compiling native C++ at `bun install` time). Zero native C++ addon builds on install.

@@ -616,6 +616,22 @@ const host: CanvasHost<SequelCanvasItemData> = {
           const paneSizes = controller.savePaneSizes(context.sharedStorage, sanitizePaneSizes(action.paneSizes));
           return { paneSizes };
         }
+        case "save-query": {
+          const saved = controller.saveQuery(wsId, wsFolder, context.storage, {
+            id: asOptionalString(action.id),
+            name: String(action.name ?? ""),
+            sql: String(action.sql ?? ""),
+            description: asOptionalString(action.description),
+            connectionId: action.connectionId === null ? null : asOptionalString(action.connectionId),
+          });
+          context.changed();
+          return { query: saved };
+        }
+        case "delete-saved-query": {
+          const deleted = controller.deleteSavedQuery(context.storage, String(action.queryId ?? ""));
+          if (deleted) context.changed();
+          return { deleted };
+        }
         case "format-schema-prompt": {
           const { connection, schema } = await controller.introspectSchema(wsId, wsFolder, context.storage, {
             connectionId: typeof action.connectionId === "string" ? action.connectionId : undefined,
@@ -631,6 +647,19 @@ const host: CanvasHost<SequelCanvasItemData> = {
         default:
           throw new Error(`Unknown Sequel tab action: ${String(action.type)}`);
       }
+    },
+  },
+
+  workspaceTransfer: {
+    exportWorkspace(context, options) {
+      return controller.exportWorkspaceConfig(context.workspace.id, context.workspace.folder, context.storage, options);
+    },
+    planImportWorkspace(data, context) {
+      return controller.planImportWorkspaceConfig(context.workspace.id, context.workspace.folder, context.storage, data);
+    },
+    async importWorkspace(data, context) {
+      await controller.importWorkspaceConfig(context.workspace.id, context.workspace.folder, context.storage, data);
+      context.changed();
     },
   },
 

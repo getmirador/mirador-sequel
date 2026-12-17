@@ -324,6 +324,18 @@ export interface QueryHistoryEntry {
   fromChat?: boolean;
 }
 
+export interface SavedQuery {
+  id: string;
+  name: string;
+  sql: string;
+  description?: string;
+  connectionId?: string;
+  connectionName?: string;
+  dialect?: DbDialect;
+  createdAt: number;
+  updatedAt: number;
+}
+
 /** What Save in the Add database form did: stored a new connection, or chose the listed one it matches. */
 export interface SavedConnection {
   connection: ConnectionPublic;
@@ -371,6 +383,7 @@ export interface SequelTabState {
   lastExplain: { sql: string; connectionId: string; plan: ExplainPlan } | null;
   proposals: MutationProposal[];
   history: QueryHistoryEntry[];
+  savedQueries: SavedQuery[];
   drafts: Record<string, string>;
   paneSizes: PaneSizes;
 }
@@ -435,6 +448,16 @@ export function inferDialectFromTarget(raw: string): DbDialect | null {
 }
 
 const SECRET_URL_PARAMS = ["password", "pass", "pwd", "token", "authToken", "auth_token", "secret", "apikey", "api_key"];
+const SECRET_URL_PARAMS_LOWER = new Set(SECRET_URL_PARAMS.map((key) => key.toLowerCase()));
+const SECRET_PARAM_PATTERN = `(?:ssl)?(?:${SECRET_URL_PARAMS.join("|")})`;
+const SECRET_KEY = new RegExp(`(?:^|[?&;])\\s*${SECRET_PARAM_PATTERN}\\s*=`, "i");
+const SECRET_PARAM_VALUE = new RegExp(`((?:^|[?&;])\\s*${SECRET_PARAM_PATTERN}\\s*=)[^&;]*`, "gi");
+const SECRET_PARAM_PAIR = new RegExp(`(^|[?&;])\\s*${SECRET_PARAM_PATTERN}\\s*=[^&;]*`, "gi");
+
+function isSecretUrlParam(key: string): boolean {
+  const lower = key.trim().toLowerCase();
+  return SECRET_URL_PARAMS_LOWER.has(lower) || (lower.startsWith("ssl") && SECRET_URL_PARAMS_LOWER.has(lower.slice(3)));
+}
 
 /** Strips password and auth tokens from a URL for safe display/logging. */
 export function redactUrl(rawUrl: string): string {
@@ -442,17 +465,16 @@ export function redactUrl(rawUrl: string): string {
   try {
     const parsed = new URL(rawUrl);
     if (parsed.password) parsed.password = MARKER;
-    for (const key of SECRET_URL_PARAMS) {
-      if (parsed.searchParams.has(key)) parsed.searchParams.set(key, MARKER);
+    for (const key of new Set(parsed.searchParams.keys())) {
+      if (isSecretUrlParam(key)) parsed.searchParams.set(key, MARKER);
     }
     return parsed.toString().split(MARKER).join("••••");
   } catch {
-    return rawUrl.replace(/(:\/\/[^:/@\s]+:)[^@\s]+(@)/g, "$1••••$2");
+    return rawUrl.replace(/(:\/\/[^:/@\s]+:)[^@\s]+(@)/g, "$1••••$2").replace(SECRET_PARAM_VALUE, "$1••••");
   }
 }
 
 const PASSWORD_BEFORE_HOST = /:\/\/[^/@\s]*:[^/@\s]*@/;
-const SECRET_KEY = new RegExp(`(?:^|[?&;])\\s*(?:ssl)?(?:${SECRET_URL_PARAMS.join("|")})\\s*=`, "i");
 
 /** Read as text rather than parsed, so a URL `new URL` rejects or a `key=value;` connection string is caught as well. */
 export function urlCarriesSecrets(rawUrl: string): boolean {
@@ -464,26 +486,39 @@ export function urlWithoutSecrets(rawUrl: string): string {
   try {
     const parsed = new URL(rawUrl);
     parsed.password = "";
-    for (const key of SECRET_URL_PARAMS) parsed.searchParams.delete(key);
+    for (const key of new Set(parsed.searchParams.keys())) {
+      if (isSecretUrlParam(key)) parsed.searchParams.delete(key);
+    }
     return parsed.toString();
   } catch {
-    return rawUrl.replace(/(:\/\/[^:/@\s]+):[^@\s]+@/g, "$1@");
+    return rawUrl
+      .replace(/(:\/\/[^:/@\s]+):[^@\s]+@/g, "$1@")
+      .replace(SECRET_PARAM_PAIR, (_m, sep: string) => (sep === "?" ? "?" : ""))
+      .replace(/^[;&]+/, "")
+      .replace(/\?&/, "?")
+      .replace(/\?$/, "");
   }
 }
 
-function passwordInUrl(url: string | undefined): string | undefined {
-  if (!url) return undefined;
+function secretsInUrl(url: string | undefined): string[] {
+  if (!url) return [];
   try {
-    return decodeURIComponent(new URL(url).password) || undefined;
+    const parsed = new URL(url);
+    const found: string[] = [];
+    if (parsed.password) found.push(decodeURIComponent(parsed.password));
+    for (const [key, value] of parsed.searchParams.entries()) {
+      if (isSecretUrlParam(key) && value) found.push(value);
+    }
+    return found;
   } catch {
-    return undefined;
+    return [];
   }
 }
 
 /** Scrubs known secret strings (passwords, tokens) out of error messages before returning to UI or agents. */
 export function scrubSecrets(text: string, secret?: ConnectionSecret): string {
   let cleaned = redactUrl(text);
-  const sensitive = [secret?.password, secret?.authToken, passwordInUrl(secret?.url)].filter(
+  const sensitive = [secret?.password, secret?.authToken, ...secretsInUrl(secret?.url)].filter(
     (v): v is string => typeof v === "string" && v.length >= 3,
   );
   for (const s of sensitive) {

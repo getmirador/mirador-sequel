@@ -3,6 +3,7 @@ import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, s
 import { homedir } from "node:os";
 import { basename, join, relative, resolve } from "node:path";
 import { DIALECT_META, inferDialectFromTarget, isAlwaysReadOnly, type ConnectionSecret, type DbDialect } from "./model.ts";
+import { isMiradorStateFile } from "./state-lock.ts";
 
 const IGNORED_DIRS = new Set([
   "node_modules",
@@ -31,8 +32,7 @@ function stableId(prefix: string, seed: string): string {
 }
 
 function isMiradorStateSqlite(filePath: string): boolean {
-  const miradorDb = resolve(join(homedir(), ".mirador", "state.sqlite"));
-  return resolve(filePath) === miradorDb;
+  return isMiradorStateFile(filePath);
 }
 
 function hasSqliteMagic(filePath: string): boolean {

@@ -1,6 +1,6 @@
 /**
- * Mirador's canvas plugin API (v36) as Sequel uses it: workspaceTab, canvas items, on-demand tools,
- * background workspace updates, and the view bridge.
+ * Mirador's canvas plugin API (v39) as Sequel uses it: workspaceTab, canvas items, on-demand tools,
+ * background workspace updates, per-workspace settings transfer, and the view bridge.
  */
 
 export type PluginItemPlacement = "page" | "tab";
@@ -83,6 +83,32 @@ export interface PluginBackgroundContext {
   storage: CanvasPluginStorage;
 }
 
+export interface PluginWorkspaceTransferContext {
+  workspace: PluginWorkspace;
+  storage: CanvasPluginStorage;
+  sharedStorage: CanvasPluginStorage;
+  changed(): void;
+}
+
+export interface PluginWorkspaceTransferPlan {
+  state: "new" | "same" | "different";
+  differs?: string[];
+  needs?: string[];
+  cautions?: string[];
+}
+
+export interface PluginWorkspaceTransfer {
+  exportWorkspace(
+    context: Pick<PluginWorkspaceTransferContext, "workspace" | "storage" | "sharedStorage">,
+    options: { includeSecrets: boolean },
+  ): Record<string, unknown> | null | undefined | Promise<Record<string, unknown> | null | undefined>;
+  planImportWorkspace(
+    data: Record<string, unknown>,
+    context: Pick<PluginWorkspaceTransferContext, "workspace" | "storage" | "sharedStorage">,
+  ): PluginWorkspaceTransferPlan | Promise<PluginWorkspaceTransferPlan>;
+  importWorkspace(data: Record<string, unknown>, context: PluginWorkspaceTransferContext): void | Promise<void>;
+}
+
 export interface CanvasHost<Data = unknown> {
   items: Record<string, PluginItemType<Data>>;
   tools: Record<string, CanvasTool<Data>>;
@@ -93,6 +119,7 @@ export interface CanvasHost<Data = unknown> {
   };
   action?(item: PluginItem<Data>, action: unknown, context: CanvasActionContext<Data>): unknown;
   workspaceTab?: WorkspaceTab;
+  workspaceTransfer?: PluginWorkspaceTransfer;
   background?(context: PluginBackgroundContext): void | Promise<void>;
 }
 
