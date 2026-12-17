@@ -72,6 +72,33 @@ function offsetThatClampsAfterZoomingOut(size: number, box: number, pointer: num
 
 const WHEEL_STEP_FACTOR = Math.exp(-0.25);
 
+/** What's wrong with the drawn lines: each one too short to see, and, sampled along its length, each card it passes through. */
+const problemsWithLines = (page: Page) =>
+  page.locator(".er-svg").evaluate((svg) => {
+    const cards = [...svg.querySelectorAll<SVGGElement>(".er-table-group")].map((group) => {
+      const { e: x, f: y } = group.transform.baseVal.consolidate()!.matrix;
+      const card = group.querySelector<SVGRectElement>(".er-card-bg")!;
+      const name = group.querySelector(".er-card-title")!.textContent;
+      return { name, left: x + 1, top: y + 1, right: x + card.width.baseVal.value - 1, bottom: y + card.height.baseVal.value - 1 };
+    });
+    return [...svg.querySelectorAll<SVGPathElement>("path.er-edge")].flatMap((line) => {
+      if (!(line.getTotalLength() > 12)) return [`${line.querySelector("title")!.textContent} is too short to see`];
+      const crossed = new Set<string | null>();
+      for (let along = 2; along < line.getTotalLength() - 2; along += 3) {
+        const point = line.getPointAtLength(along);
+        cards.filter((card) => point.x > card.left && point.x < card.right && point.y > card.top && point.y < card.bottom).forEach((card) => crossed.add(card.name));
+      }
+      return [...crossed].map((name) => `${line.querySelector("title")!.textContent} crosses ${name}`);
+    });
+  });
+
+const raisedLineTitles = (page: Page) =>
+  page.locator(".er-edges-raised path.er-edge title").evaluateAll((titles) => titles.map((title) => title.textContent).sort());
+
+async function untilRaisedLinesAre(page: Page, count: number) {
+  await page.waitForFunction((wanted) => document.querySelectorAll(".er-edges-raised path.er-edge").length === wanted, count);
+}
+
 describe("the ER graph", () => {
   let ui: UiSession;
 
@@ -90,6 +117,60 @@ describe("the ER graph", () => {
     await page.locator(".er-table-group", { hasText: "t24_entity" }).waitFor();
     return page;
   }
+
+  async function openShopGraph() {
+    const page = await ui.openTab({ width: 1100 });
+    await chooseConnection(page, /shop\.sqlite/, "orders");
+    await page.getByRole("tab", { name: /ER graph/ }).click();
+    await page.locator(".er-table-group", { hasText: "order_items" }).waitFor();
+    return page;
+  }
+
+  const cardTitled = (page: Page, name: string) => page.locator(".er-table-group").filter({ has: page.locator(".er-card-title", { hasText: new RegExp(`^${name}$`) }) });
+
+  test("no line passes through a card, in a chain that wraps into bands or in a schema with a self-reference", async () => {
+    const wide = await openWideGraph();
+    expect(await wide.locator("path.er-edge").count()).toBe(23);
+    expect(await problemsWithLines(wide)).toEqual([]);
+    await wide.close();
+
+    const shop = await openShopGraph();
+    expect(await shop.locator("path.er-edge").count()).toBe(7);
+    expect(await problemsWithLines(shop)).toEqual([]);
+    await shop.close();
+  });
+
+  test("hovering a table draws its own lines above the cards, and moving off puts them back", async () => {
+    const page = await openShopGraph();
+    expect(await raisedLineTitles(page)).toEqual([]);
+
+    await cardTitled(page, "orders").hover();
+    await untilRaisedLinesAre(page, 2);
+    expect(await raisedLineTitles(page)).toEqual(["order_items.order_id → orders.id", "orders.customer_id → customers.id"]);
+    expect(await page.locator(".er-svg").evaluate((svg) => svg.lastElementChild!.classList.contains("er-edges-raised"))).toBe(true);
+    expect(await page.locator("path.er-edge").count()).toBe(7);
+
+    await page.getByPlaceholder("Filter tables or columns…").hover();
+    await untilRaisedLinesAre(page, 0);
+    expect(await page.locator("path.er-edge").count()).toBe(7);
+    await page.close();
+  });
+
+  test("a hovered table that the filter hides doesn't come back with its lines raised", async () => {
+    const page = await openShopGraph();
+    await cardTitled(page, "orders").hover();
+    await untilRaisedLinesAre(page, 2);
+
+    const filter = page.getByPlaceholder("Filter tables or columns…");
+    await filter.fill("reviews");
+    await cardTitled(page, "orders").waitFor({ state: "detached" });
+    await filter.hover();
+    await filter.fill("");
+    await cardTitled(page, "orders").waitFor();
+
+    expect(await raisedLineTitles(page)).toEqual([]);
+    await page.close();
+  });
 
   test("dragging pans the graph without selecting the table it started on, and a plain click still selects", async () => {
     const page = await openWideGraph();
@@ -240,6 +321,7 @@ describe("the ER graph", () => {
     });
     expect(inView).toBe(true);
     expect(await page.locator(".er-hint").textContent()).not.toContain("double-click");
+    expect(await raisedLineTitles(page)).toEqual(["t21_entity.prev_id → t20_entity.id", "t22_entity.prev_id → t21_entity.id"]);
 
     await focused.click();
     expect(await page.locator(".er-table-group.selected").count()).toBe(0);

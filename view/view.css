@@ -625,7 +625,8 @@ button {
   stroke-width: 1.5;
   color: light-dark(#94a3b8, #475569);
 }
-.er-edge.highlighted {
+.er-edges-raised { pointer-events: none; }
+.er-edges-raised .er-edge {
   stroke: var(--mirador-accent, #6366f1);
   color: var(--mirador-accent, #6366f1);
   stroke-width: 2.3;

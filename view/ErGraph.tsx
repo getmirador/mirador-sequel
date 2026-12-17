@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent } from "react";
 import { DIALECT_META, formatSchemaForPrompt, type SchemaInfo, type TableInfo } from "../sequel/model.ts";
+import { HEADER_H, ROW_H, layoutErGraph, touchesAny, type CardLayout, type EdgeLayout } from "./er-layout.ts";
 import { keysOfTablesNamed, tableKeyOf } from "./table-keys.ts";
 
 interface ErGraphProps {
@@ -13,24 +14,6 @@ interface ErGraphProps {
   onSelectedTablesChange?(tables: string[]): void;
 }
 
-interface TableLayout {
-  key: string;
-  table: TableInfo;
-  x: number;
-  y: number;
-  w: number;
-  h: number;
-  shownCols: TableInfo["columns"];
-  hiddenColCount: number;
-}
-
-const CARD_W = 236;
-const HEADER_H = 34;
-const ROW_H = 22;
-const MAX_COLS = 14;
-const GAP_X = 64;
-const GAP_Y = 36;
-const PAD = 28;
 const MIN_ZOOM = 0.2;
 const MAX_ZOOM = 2;
 const ZOOM_STEP = 1.15;
@@ -64,7 +47,7 @@ function wheelZoomFactor(deltaY: number): number {
   return Math.exp(-Math.max(-50, Math.min(50, deltaY)) * 0.005);
 }
 
-function centerOf(layouts: TableLayout[]): { x: number; y: number } {
+function centerOf(layouts: CardLayout[]): { x: number; y: number } {
   const left = Math.min(...layouts.map((l) => l.x));
   const right = Math.max(...layouts.map((l) => l.x + l.w));
   const top = Math.min(...layouts.map((l) => l.y));
@@ -105,92 +88,12 @@ export function ErGraph({
     );
   }, [schema.tables, search]);
 
-  const { layouts, edges, width, height } = useMemo(() => {
-    // Sort tables with more foreign key connections earlier for cleaner reading
-    const degree = new Map<string, number>();
-    for (const t of visibleTables) {
-      const k = tableKeyOf(t);
-      degree.set(k, (degree.get(k) ?? 0) + t.foreignKeys.length);
-      for (const fk of t.foreignKeys) {
-        const rk = fk.refSchema && fk.refSchema !== "main" ? `${fk.refSchema}.${fk.refTable}` : fk.refTable;
-        degree.set(rk, (degree.get(rk) ?? 0) + 1);
-      }
-    }
-    const ordered = [...visibleTables].sort((a, b) => (degree.get(tableKeyOf(b)) ?? 0) - (degree.get(tableKeyOf(a)) ?? 0) || a.name.localeCompare(b.name));
-
-    const colsPerRow = Math.max(1, Math.min(4, Math.ceil(Math.sqrt(ordered.length))));
-    const colHeights = new Array<number>(colsPerRow).fill(PAD);
-    const placed: TableLayout[] = [];
-    const byKey = new Map<string, TableLayout>();
-    const byName = new Map<string, TableLayout>();
-
-    for (const table of ordered) {
-      // Place into shortest column for balanced masonry layout
-      let bestCol = 0;
-      for (let c = 1; c < colsPerRow; c++) {
-        if (colHeights[c]! < colHeights[bestCol]!) bestCol = c;
-      }
-      const shownCols = table.columns.slice(0, MAX_COLS);
-      const hiddenColCount = Math.max(0, table.columns.length - shownCols.length);
-      const h = HEADER_H + Math.max(1, shownCols.length) * ROW_H + (hiddenColCount > 0 ? 20 : 8);
-      const x = PAD + bestCol * (CARD_W + GAP_X);
-      const y = colHeights[bestCol]!;
-      colHeights[bestCol] = y + h + GAP_Y;
-
-      const key = tableKeyOf(table);
-      const layout: TableLayout = { key, table, x, y, w: CARD_W, h, shownCols, hiddenColCount };
-      placed.push(layout);
-      byKey.set(key.toLowerCase(), layout);
-      byName.set(table.name.toLowerCase(), layout);
-    }
-
-    const fkEdges: {
-      id: string;
-      fromKey: string;
-      toKey: string;
-      x1: number;
-      y1: number;
-      x2: number;
-      y2: number;
-      label: string;
-    }[] = [];
-
-    for (const src of placed) {
-      for (let idx = 0; idx < src.table.foreignKeys.length; idx++) {
-        const fk = src.table.foreignKeys[idx]!;
-        const targetKey = fk.refSchema && fk.refSchema !== "main" ? `${fk.refSchema}.${fk.refTable}`.toLowerCase() : fk.refTable.toLowerCase();
-        const dst = byKey.get(targetKey) ?? byName.get(fk.refTable.toLowerCase());
-        if (!dst) continue;
-
-        const srcColIdx = Math.max(0, src.shownCols.findIndex((c) => c.name === fk.column));
-        const dstColIdx = Math.max(0, dst.shownCols.findIndex((c) => c.name === fk.refColumn));
-        const y1 = src.y + HEADER_H + srcColIdx * ROW_H + ROW_H / 2;
-        const y2 = dst.y + HEADER_H + dstColIdx * ROW_H + ROW_H / 2;
-
-        const srcLeftOfDst = src.x + src.w <= dst.x;
-        const dstLeftOfSrc = dst.x + dst.w <= src.x;
-        const x1 = srcLeftOfDst ? src.x + src.w : dstLeftOfSrc ? src.x : src.x + src.w;
-        const x2 = srcLeftOfDst ? dst.x : dstLeftOfSrc ? dst.x + dst.w : dst.x + dst.w;
-
-        fkEdges.push({
-          id: `${src.key}.${fk.column}->${dst.key}.${fk.refColumn}-${idx}`,
-          fromKey: src.key,
-          toKey: dst.key,
-          x1,
-          y1,
-          x2,
-          y2,
-          label: `${fk.column} → ${fk.refColumn}`,
-        });
-      }
-    }
-
-    const totalW = Math.max(540, colsPerRow * (CARD_W + GAP_X) - GAP_X + PAD * 2);
-    const totalH = Math.max(360, Math.max(...colHeights, 300) + PAD);
-    return { layouts: placed, edges: fkEdges, width: totalW, height: totalH };
-  }, [visibleTables]);
+  const { cards, edges, width, height } = useMemo(() => layoutErGraph(visibleTables), [visibleTables]);
 
   const selectedSet = useMemo(() => new Set(selected), [selected]);
+  const [hoveredKey, setHoveredKey] = useState<string | null>(null);
+  useLayoutEffect(() => setHoveredKey(null), [visibleTables]);
+  const raisedKeys = useMemo(() => new Set(hoveredKey ? [...selected, hoveredKey] : selected), [selected, hoveredKey]);
 
   const zoomAround = (factor: number, point?: Point) => {
     const box = scrollBox.current;
@@ -221,7 +124,7 @@ export function ErGraph({
 
   useLayoutEffect(() => {
     const box = scrollBox.current;
-    const focused = layouts.filter((layout) => focusKeys.includes(layout.key));
+    const focused = cards.filter((card) => focusKeys.includes(card.key));
     if (!box || focused.length === 0) return;
     const center = centerOf(focused);
     box.scrollTo({ left: Math.max(0, center.x * zoom - box.clientWidth / 2), top: Math.max(0, center.y * zoom - box.clientHeight / 2) });
@@ -334,7 +237,7 @@ export function ErGraph({
         onPointerUp={endPan}
         onPointerCancel={endPan}
       >
-        {layouts.length === 0 ? (
+        {cards.length === 0 ? (
           <div className="empty-card">No tables or views found in this database.</div>
         ) : (
           <svg
@@ -349,31 +252,13 @@ export function ErGraph({
               </marker>
             </defs>
 
-            {/* Foreign-key bezier edges */}
-            {edges.map((e) => {
-              const highlighted = selectedSet.has(e.fromKey.toLowerCase()) || selectedSet.has(e.toKey.toLowerCase());
-              const dx = Math.abs(e.x2 - e.x1);
-              const curve = Math.max(36, dx * 0.45);
-              const c1x = e.x1 <= e.x2 ? e.x1 + curve : e.x1 - curve;
-              const c2x = e.x1 <= e.x2 ? e.x2 - curve : e.x2 + curve;
-              const d =
-                e.fromKey === e.toKey
-                  ? `M ${e.x1} ${e.y1} C ${e.x1 + 50} ${e.y1 - 24}, ${e.x2 + 50} ${e.y2 + 24}, ${e.x2} ${e.y2}`
-                  : `M ${e.x1} ${e.y1} C ${c1x} ${e.y1}, ${c2x} ${e.y2}, ${e.x2} ${e.y2}`;
-              return (
-                <path
-                  key={e.id}
-                  d={d}
-                  className={`er-edge ${highlighted ? "highlighted" : ""}`}
-                  markerEnd="url(#er-arrow)"
-                >
-                  <title>{e.label}</title>
-                </path>
-              );
-            })}
+            {edges
+              .filter((edge) => !touchesAny(edge, raisedKeys))
+              .map((edge) => (
+                <EdgePath key={edge.id} edge={edge} />
+              ))}
 
-            {/* Table nodes */}
-            {layouts.map((node) => {
+            {cards.map((node) => {
               const isSelected = selectedSet.has(node.key);
               const fkCols = new Set(node.table.foreignKeys.map((fk) => fk.column));
               return (
@@ -383,6 +268,8 @@ export function ErGraph({
                   className={`er-table-group ${isSelected ? "selected" : ""}`}
                   onClick={() => toggleSelect(node.key)}
                   onDoubleClick={() => onBrowseTable?.(node.table)}
+                  onPointerEnter={() => setHoveredKey(node.key)}
+                  onPointerLeave={() => setHoveredKey((current) => (current === node.key ? null : current))}
                 >
                   <rect width={node.w} height={node.h} rx="7" className="er-card-bg" />
                   <rect width={node.w} height={HEADER_H} rx="7" className="er-card-head" />
@@ -427,9 +314,25 @@ export function ErGraph({
                 </g>
               );
             })}
+
+            <g className="er-edges-raised">
+              {edges
+                .filter((edge) => touchesAny(edge, raisedKeys))
+                .map((edge) => (
+                  <EdgePath key={edge.id} edge={edge} />
+                ))}
+            </g>
           </svg>
         )}
       </div>
     </div>
+  );
+}
+
+function EdgePath({ edge }: { edge: EdgeLayout }) {
+  return (
+    <path d={edge.path} className="er-edge" markerEnd="url(#er-arrow)">
+      <title>{edge.label}</title>
+    </path>
   );
 }
