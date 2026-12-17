@@ -7,7 +7,7 @@ Bring visual multi-database exploration, strictly read-only SQL querying, EXPLAI
 ## Architecture
 
 ```
-Workspace Databases (SQLite / DuckDB / PostgreSQL / MySQL / MariaDB / ClickHouse / LibSQL / MSSQL)
+Workspace Databases (SQLite / DuckDB / PostgreSQL / MySQL / MariaDB / ClickHouse / LibSQL / MSSQL / Impala)
         │
         ▼
   Discovery & Credential Isolation (sequel/discovery.ts, sequel/model.ts)
@@ -25,6 +25,7 @@ Workspace Databases (SQLite / DuckDB / PostgreSQL / MySQL / MariaDB / ClickHouse
   - LibSqlAdapter (fetch Hrana v2): Bearer-authenticated Turso/LibSQL queries & schema
   - DuckDbAdapter (duckdb CLI): -readonly JSON queries & temp-copy dry-run diffs
   - MssqlAdapter (lazy pure-JS tedious): SQL Server / Azure SQL + BEGIN TRAN...ROLLBACK TRAN dry-run
+  - ImpalaAdapter (isolated Bun child process + pure-JS hive-driver + pinned MIT krb5 bundle): read-only binary HS2 (V6) over TLS/Kerberos, single-DB GetTables/GetColumns, Impala EXPLAIN tree parser
   - SqlGuard (sequel/sql-guard.ts): lexer-aware comment/quote/dollar-quote parser blocking writes in db_query
   - DiffEngine & ExplainParser: PK-aware before/after row diffs + Postgres/MySQL/SQLite/text plan trees
         │

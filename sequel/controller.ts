@@ -3,9 +3,11 @@ import { basename, join, resolve } from "node:path";
 import type { CanvasPluginStorage } from "../mirador/api.ts";
 import { discoverWorkspaceConnections } from "./discovery.ts";
 import { AdapterRegistry } from "./drivers/index.ts";
+import { urlSetsKrb5Config } from "./drivers/impala-config.ts";
 import {
   DIALECT_META,
   inferDialectFromTarget,
+  isAlwaysReadOnly,
   proposalIsOpen,
   takesTlsMode,
   toPublicConnection,
@@ -100,7 +102,7 @@ function connectionFromInput(input: AddConnectionInput, id: string, workspaceFol
   const rawTarget = input.url?.trim() || input.filePath?.trim() || "";
   const dialect: DbDialect | null = input.dialect ?? (rawTarget ? inferDialectFromTarget(rawTarget) : null);
   if (!dialect) {
-    throw new Error("Choose a database dialect or provide a connection URL with a scheme (postgres://, mysql://, mariadb://, sqlite://, clickhouse://, duckdb://, libsql://, mssql://).");
+    throw new Error("Choose a database dialect or provide a connection URL with a scheme (postgres://, mysql://, mariadb://, sqlite://, clickhouse://, duckdb://, libsql://, mssql://, impala://).");
   }
 
   const isFileDialect = dialect === "sqlite" || dialect === "duckdb";
@@ -133,7 +135,7 @@ function connectionFromInput(input: AddConnectionInput, id: string, workspaceFol
     ...(input.password ? { password: input.password } : {}),
     ...(input.authToken ? { authToken: input.authToken } : {}),
     ...(input.tls ? { tls: input.tls } : {}),
-    readOnly: isMiradorStateFile(filePath) ? true : Boolean(input.readOnly),
+    readOnly: isMiradorStateFile(filePath) || isAlwaysReadOnly(dialect) ? true : Boolean(input.readOnly),
   };
 }
 
@@ -156,6 +158,12 @@ export function draftConnection(input: AddConnectionInput, workspaceFolder: stri
   const checked = connectionFromInput(input, "draft", workspaceFolder);
   if (checked.dialect === "libsql" && !checked.url) {
     throw new Error("Pass url for LibSQL / Turso, such as libsql://my-db-my-org.turso.io: the card has no host field for it.");
+  }
+  if (checked.dialect === "impala" && !checked.url) {
+    throw new Error(`Pass url for Impala, such as ${DIALECT_META.impala.sampleUrl}: the card has no host field for it.`);
+  }
+  if (checked.dialect === "impala" && checked.url && urlSetsKrb5Config(checked.url)) {
+    throw new Error("Leave krb5conf out of agent-drafted Impala URLs; the user must configure custom krb5.conf paths manually.");
   }
   const draft: ConnectionDraft = {
     dialect: checked.dialect,
@@ -287,7 +295,7 @@ export class SequelController {
     const discovered = this.discoveredFor(workspaceId, workspaceFolder, forceDiscover);
     const merged = [...manual, ...discovered];
     return merged.map((c) => {
-      const forcedRo = isMiradorStateFile(c.filePath);
+      const forcedRo = isMiradorStateFile(c.filePath) || isAlwaysReadOnly(c.dialect);
       const override = meta.readOnlyOverrides[c.id];
       return {
         ...c,
@@ -389,6 +397,9 @@ export class SequelController {
     const conn = this.resolveConnection(workspaceId, workspaceFolder, storage, connectionId);
     if (isMiradorStateFile(conn.filePath) && !readOnly) {
       throw new Error("~/.mirador/state.sqlite is always locked as read-only.");
+    }
+    if (isAlwaysReadOnly(conn.dialect) && !readOnly) {
+      throw new Error(`${DIALECT_META[conn.dialect].label} connections are always read-only.`);
     }
     const meta = this.readMeta(storage);
     meta.readOnlyOverrides[conn.id] = readOnly;
@@ -611,6 +622,9 @@ export class SequelController {
   ): Promise<{ connection: ConnectionPublic; proposal: MutationProposal }> {
     const conn = this.resolveConnection(workspaceId, workspaceFolder, storage, options.connectionId);
     if (conn.readOnly) {
+      if (isAlwaysReadOnly(conn.dialect)) {
+        throw new Error(`${DIALECT_META[conn.dialect].label} connections are read-only in Sequel.`);
+      }
       throw new Error(`Connection "${conn.name}" is locked as read-only. Unlock it in the Sequel tab if you intend to propose mutations.`);
     }
     const sql = options.sql.trim();
@@ -669,7 +683,11 @@ export class SequelController {
     const existing = this.openProposal(storage, proposalId);
     const conn = this.resolveConnection(workspaceId, workspaceFolder, storage, existing.connectionId);
     if (conn.readOnly) {
-      throw new Error(`Connection "${conn.name}" is locked as read-only.`);
+      throw new Error(
+        isAlwaysReadOnly(conn.dialect)
+          ? `${DIALECT_META[conn.dialect].label} connections are read-only in Sequel.`
+          : `Connection "${conn.name}" is locked as read-only.`,
+      );
     }
 
     const tabKey = this.tabRunKey(workspaceId, conn, inTab);

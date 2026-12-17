@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import type { PluginItem } from "../mirador/api.ts";
 import {
   DIALECT_META,
+  isAlwaysReadOnly,
   proposalIsOpen,
   qualifiedTableName,
   type ConnectionPublic,
@@ -231,9 +232,13 @@ function WorkspaceTabApp() {
                 role="switch"
                 aria-checked={activeConn.readOnly}
                 className="switch"
-                disabled={isBusy}
+                disabled={isBusy || isAlwaysReadOnly(activeConn.dialect)}
                 onClick={() => void runAction({ type: "set-readonly", connectionId: activeConn.id, readOnly: !activeConn.readOnly })}
-                title="Block dry-runs and writes on this connection"
+                title={
+                  isAlwaysReadOnly(activeConn.dialect)
+                    ? `${DIALECT_META[activeConn.dialect].label} connections are read-only in Sequel`
+                    : "Block dry-runs and writes on this connection"
+                }
               >
                 <span className="switch-track" aria-hidden="true" />
                 Read-only
@@ -457,7 +462,7 @@ function WorkspaceTabApp() {
           {!activeConn ? (
             <div className="welcome-empty">
               <h2>Connect a database</h2>
-              <p>Sequel works with PostgreSQL, MySQL, MariaDB, SQLite, ClickHouse, DuckDB, LibSQL / Turso and SQL Server.</p>
+              <p>Sequel works with PostgreSQL, MySQL, MariaDB, SQLite, ClickHouse, DuckDB, LibSQL / Turso, SQL Server and Impala.</p>
               <p>
                 Discover looks in this workspace for SQLite and DuckDB files, database URLs in <code>.env</code> files, and{" "}
                 <code>docker-compose.yml</code> services.

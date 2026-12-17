@@ -23,6 +23,7 @@ function schemaOfBareNames(schema: SchemaInfo): string | undefined {
     case "mysql":
     case "mariadb":
     case "clickhouse":
+    case "impala":
       return schema.database;
     default:
       return undefined;

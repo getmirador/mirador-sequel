@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join, relative, resolve } from "node:path";
-import { DIALECT_META, inferDialectFromTarget, type ConnectionSecret, type DbDialect } from "./model.ts";
+import { DIALECT_META, inferDialectFromTarget, isAlwaysReadOnly, type ConnectionSecret, type DbDialect } from "./model.ts";
 
 const IGNORED_DIRS = new Set([
   "node_modules",
@@ -157,7 +157,7 @@ function discoverEnvFiles(workspaceFolder: string): ConnectionSecret[] {
 
     // 1. URL-based DB variables
     for (const [key, val] of Object.entries(vars)) {
-      if (!/(?:DATABASE|DB|POSTGRES|PG|MYSQL|MARIADB|CLICKHOUSE|TURSO|LIBSQL|MSSQL|SQLSERVER|DUCKDB|SQLITE).*URL$/i.test(key) && key !== "DATABASE_URI" && key !== "DIRECT_URL") {
+      if (!/(?:DATABASE|DB|POSTGRES|PG|MYSQL|MARIADB|CLICKHOUSE|TURSO|LIBSQL|MSSQL|SQLSERVER|IMPALA|DUCKDB|SQLITE).*URL$/i.test(key) && key !== "DATABASE_URI" && key !== "DIRECT_URL") {
         continue;
       }
       let dialect = inferDialectFromTarget(val);
@@ -201,7 +201,7 @@ function discoverEnvFiles(workspaceFolder: string): ConnectionSecret[] {
         url: val,
         database: databaseFromUrl(val),
         ...(authToken ? { authToken } : {}),
-        readOnly: false,
+        readOnly: isAlwaysReadOnly(dialect),
       });
     }
 

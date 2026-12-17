@@ -65,9 +65,19 @@ const WRITE_KEYWORDS = new Set([
 
 const DDL_KEYWORDS = new Set(["CREATE", "ALTER", "DROP", "TRUNCATE", "RENAME"]);
 
+export interface SqlGuardOptions {
+  /** Treat `\"` as an escaped double quote inside `"..."` strings (Apache Impala / MySQL ANSI_QUOTES=off). */
+  doubleQuoteBackslashEscape?: boolean;
+  /** Lex `[name]` as a quoted identifier (SQL Server). Off by default so array/map subscripts like `mp["]--"]` stay parsed as expressions. */
+  bracketIdentifiers?: boolean;
+  /** Lex PostgreSQL `$tag$...$tag$` dollar-quoted strings (defaults to true unless `doubleQuoteBackslashEscape` is set). */
+  dollarQuotes?: boolean;
+}
+
 /** Splits a SQL script into individual statements ignoring semicolons inside quotes/comments. */
-export function splitStatements(sql: string): string[] {
+export function splitStatements(sql: string, options: SqlGuardOptions = {}): string[] {
   const out: string[] = [];
+  const allowDollarQuotes = options.dollarQuotes ?? !options.doubleQuoteBackslashEscape;
   let start = 0;
   let i = 0;
   const n = sql.length;
@@ -76,10 +86,10 @@ export function splitStatements(sql: string): string[] {
     const ch = sql[i]!;
     const next = sql[i + 1];
 
-    // Line comment --
+    // Line comment -- (terminated by \n or bare \r)
     if (ch === "-" && next === "-") {
       i += 2;
-      while (i < n && sql[i] !== "\n") i++;
+      while (i < n && sql[i] !== "\n" && sql[i] !== "\r") i++;
       continue;
     }
     // Block comment /* ... */
@@ -92,9 +102,10 @@ export function splitStatements(sql: string): string[] {
     // Single, double, or backtick quoted strings/identifiers
     if (ch === "'" || ch === '"' || ch === "`") {
       const quote = ch;
+      const allowBackslash = quote === "'" || (quote === '"' && Boolean(options.doubleQuoteBackslashEscape));
       i++;
       while (i < n) {
-        if (sql[i] === "\\" && quote !== '"' && i + 1 < n) {
+        if (allowBackslash && sql[i] === "\\" && i + 1 < n) {
           i += 2;
           continue;
         }
@@ -110,8 +121,24 @@ export function splitStatements(sql: string): string[] {
       }
       continue;
     }
+    // Bracket-quoted identifier [name] (opt-in for SQL Server only)
+    if (ch === "[" && options.bracketIdentifiers) {
+      i++;
+      while (i < n) {
+        if (sql[i] === "]") {
+          if (sql[i + 1] === "]") {
+            i += 2;
+            continue;
+          }
+          i++;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
     // Postgres dollar-quoted string $tag$...$tag$
-    if (ch === "$") {
+    if (ch === "$" && allowDollarQuotes) {
       const match = /^\$[A-Za-z0-9_]*\$/.exec(sql.slice(i));
       if (match) {
         const tag = match[0];
@@ -133,8 +160,8 @@ export function splitStatements(sql: string): string[] {
   return out;
 }
 
-/** Strips comments and replaces string/identifier literals with spaces so keyword scanning never false-triggers on literals. */
-export function stripCommentsAndLiterals(sql: string): string {
+function stripSql(sql: string, options: SqlGuardOptions & { maskQuotedIdentifiers: boolean }): string {
+  const allowDollarQuotes = options.dollarQuotes ?? !options.doubleQuoteBackslashEscape;
   let out = "";
   let i = 0;
   const n = sql.length;
@@ -145,7 +172,7 @@ export function stripCommentsAndLiterals(sql: string): string {
 
     if (ch === "-" && next === "-") {
       i += 2;
-      while (i < n && sql[i] !== "\n") i++;
+      while (i < n && sql[i] !== "\n" && sql[i] !== "\r") i++;
       out += " ";
       continue;
     }
@@ -176,7 +203,47 @@ export function stripCommentsAndLiterals(sql: string): string {
       out += " '' ";
       continue;
     }
-    if (ch === "$") {
+    if (ch === '"' || ch === "`") {
+      const quote = ch;
+      const allowBackslash = quote === '"' && Boolean(options.doubleQuoteBackslashEscape);
+      const tokenStart = i;
+      i++;
+      while (i < n) {
+        if (allowBackslash && sql[i] === "\\" && i + 1 < n) {
+          i += 2;
+          continue;
+        }
+        if (sql[i] === quote) {
+          if (sql[i + 1] === quote) {
+            i += 2;
+            continue;
+          }
+          i++;
+          break;
+        }
+        i++;
+      }
+      out += options.maskQuotedIdentifiers ? " __id__ " : sql.slice(tokenStart, i);
+      continue;
+    }
+    if (ch === "[" && options.bracketIdentifiers) {
+      const tokenStart = i;
+      i++;
+      while (i < n) {
+        if (sql[i] === "]") {
+          if (sql[i + 1] === "]") {
+            i += 2;
+            continue;
+          }
+          i++;
+          break;
+        }
+        i++;
+      }
+      out += options.maskQuotedIdentifiers ? " __id__ " : sql.slice(tokenStart, i);
+      continue;
+    }
+    if (ch === "$" && allowDollarQuotes) {
       const match = /^\$[A-Za-z0-9_]*\$/.exec(sql.slice(i));
       if (match) {
         const tag = match[0];
@@ -192,9 +259,14 @@ export function stripCommentsAndLiterals(sql: string): string {
   return out;
 }
 
-/** Extracts top-level keyword tokens from a statement (ignoring comments & string literals). */
-function statementTokens(stmt: string): string[] {
-  const cleaned = stripCommentsAndLiterals(stmt);
+/** Strips comments and string literals while keeping quoted identifiers intact (e.g. for target-table extraction). */
+export function stripCommentsAndLiterals(sql: string, options: SqlGuardOptions = {}): string {
+  return stripSql(sql, { ...options, maskQuotedIdentifiers: false });
+}
+
+/** Extracts top-level keyword tokens from a statement, ignoring comments, string literals, and quoted identifiers. */
+function statementTokens(stmt: string, options: SqlGuardOptions = {}): string[] {
+  const cleaned = stripSql(stmt, { ...options, maskQuotedIdentifiers: true });
   return cleaned
     .split(/[^A-Za-z0-9_]+/)
     .filter(Boolean)
@@ -202,14 +274,14 @@ function statementTokens(stmt: string): string[] {
 }
 
 /** Classifies a single SQL statement and verifies whether it is strictly read-only. */
-function classifySingle(stmt: string): { kind: string; readOnly: boolean; isDdl: boolean; reason?: string } {
-  const tokens = statementTokens(stmt);
+function classifySingle(stmt: string, options: SqlGuardOptions = {}): { kind: string; readOnly: boolean; isDdl: boolean; reason?: string } {
+  const tokens = statementTokens(stmt, options);
   if (tokens.length === 0) return { kind: "EMPTY", readOnly: true, isDdl: false };
 
   const first = tokens[0]!;
   if (first === "PRAGMA") {
     // SQLite PRAGMA with `=` mutates settings (e.g. PRAGMA foreign_keys = OFF).
-    const stripped = stripCommentsAndLiterals(stmt);
+    const stripped = stripSql(stmt, { ...options, maskQuotedIdentifiers: true });
     if (stripped.includes("=")) {
       return { kind: "PRAGMA_WRITE", readOnly: false, isDdl: false, reason: "PRAGMA assignments modify database state." };
     }
@@ -217,7 +289,7 @@ function classifySingle(stmt: string): { kind: string; readOnly: boolean; isDdl:
   }
 
   if (first === "WITH") {
-    // CTEs can wrap data-modifying statements (WITH x AS (...) DELETE/UPDATE/INSERT ...)
+    // CTEs can wrap data-modifying statements (WITH x AS (...) DELETE/UPDATE/INSERT/UPSERT ...)
     const mutating = tokens.find((t) => WRITE_KEYWORDS.has(t));
     if (mutating) {
       return {
@@ -232,7 +304,7 @@ function classifySingle(stmt: string): { kind: string; readOnly: boolean; isDdl:
 
   if (first === "SELECT") {
     // Guard against SELECT ... INTO (creates table in Postgres/MSSQL) or FOR UPDATE locking
-    if (/\bSELECT\b[\s\S]*\bINTO\b/i.test(stripCommentsAndLiterals(stmt))) {
+    if (/\bSELECT\b[\s\S]*\bINTO\b/i.test(stripSql(stmt, { ...options, maskQuotedIdentifiers: true }))) {
       return { kind: "SELECT_INTO", readOnly: false, isDdl: true, reason: "SELECT INTO creates a table." };
     }
     return { kind: "SELECT", readOnly: true, isDdl: false };
@@ -264,8 +336,8 @@ function classifySingle(stmt: string): { kind: string; readOnly: boolean; isDdl:
 }
 
 /** Analyzes an entire SQL input for read-only safety and statement kinds. */
-export function analyzeSql(sql: string): SqlAnalysis {
-  const statements = splitStatements(sql);
+export function analyzeSql(sql: string, options: SqlGuardOptions = {}): SqlAnalysis {
+  const statements = splitStatements(sql, options);
   if (statements.length === 0) {
     return { statements: [], kinds: [], isReadOnly: false, isDdl: false, hasWrites: false, reason: "SQL query is empty." };
   }
@@ -277,7 +349,7 @@ export function analyzeSql(sql: string): SqlAnalysis {
   let reason: string | undefined;
 
   for (const stmt of statements) {
-    const info = classifySingle(stmt);
+    const info = classifySingle(stmt, options);
     kinds.push(info.kind);
     if (!info.readOnly) {
       isReadOnly = false;

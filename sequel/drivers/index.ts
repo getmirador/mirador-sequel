@@ -2,6 +2,7 @@ import type { DbDialect } from "../model.ts";
 import { BunSqlAdapter } from "./bun-sql.ts";
 import { ClickHouseAdapter } from "./clickhouse.ts";
 import { DuckDbAdapter } from "./duckdb.ts";
+import { ImpalaAdapter } from "./impala.ts";
 import { LibSqlAdapter } from "./libsql.ts";
 import { MssqlAdapter } from "./mssql.ts";
 import { SqliteAdapter } from "./sqlite.ts";
@@ -18,6 +19,7 @@ export class AdapterRegistry {
     duckdb: new DuckDbAdapter(),
     libsql: new LibSqlAdapter(),
     mssql: new MssqlAdapter(),
+    impala: new ImpalaAdapter(),
   };
 
   get(dialect: DbDialect): DbAdapter {

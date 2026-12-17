@@ -38,9 +38,10 @@ const LANGUAGE_DIALECTS: Record<DbDialect, SQLDialect> = {
   sqlite: SQLite,
   libsql: SQLite,
   mssql: MSSQL,
-  // DuckDB follows PostgreSQL's syntax, and ClickHouse's is close to standard SQL; lang-sql has neither.
+  // DuckDB follows PostgreSQL's syntax, ClickHouse's is close to standard SQL, and Impala uses backtick quoting like MySQL; lang-sql has none of them.
   duckdb: PostgreSQL,
   clickhouse: StandardSQL,
+  impala: MySQL,
 };
 
 const fromOutside = Annotation.define<true>();

@@ -6,7 +6,8 @@ export type DbDialect =
   | "clickhouse"
   | "duckdb"
   | "libsql"
-  | "mssql";
+  | "mssql"
+  | "impala";
 
 export interface DialectMeta {
   id: DbDialect;
@@ -102,6 +103,16 @@ export const DIALECT_META: Record<DbDialect, DialectMeta> = {
     quoteId: bracketQuote,
     sampleUrl: "mssql://sa:pass@localhost:1433/master",
   },
+  impala: {
+    id: "impala",
+    label: "Impala",
+    badge: "Impala",
+    defaultPort: 21050,
+    supportsTransactionalDml: false,
+    supportsTransactionalDdl: false,
+    quoteId: backtickQuote,
+    sampleUrl: "impala://host:21050/default?auth=kerberos&tls=require&ca=/path/to/ca.pem",
+  },
 };
 
 export type ConnectionSource = "sqlite-file" | "duckdb-file" | "env" | "docker-compose" | "manual";
@@ -133,6 +144,11 @@ export function takesTlsMode(dialect: DbDialect): boolean {
   return dialect === "postgres" || dialect === "mysql" || dialect === "mariadb" || dialect === "mssql";
 }
 
+/** Dialects Sequel only ever reads from (no dry-run or write proposals). */
+export function isAlwaysReadOnly(dialect: DbDialect): boolean {
+  return dialect === "impala";
+}
+
 /** What an agent knows of a database it asks the user to add. It never holds a password or token: the user types those on its card. */
 export interface ConnectionDraft {
   dialect: DbDialect;
@@ -150,7 +166,7 @@ export interface ConnectionDraft {
 /** What the user types on an agent's Add database card, out of the agent's sight; null when there's no field for it. */
 export function secretTypedOnCard(draft: ConnectionDraft): "password" | "auth token" | null {
   if (draft.dialect === "libsql") return "auth token";
-  if (draft.dialect === "sqlite" || draft.dialect === "duckdb" || draft.url) return null;
+  if (draft.dialect === "sqlite" || draft.dialect === "duckdb" || draft.dialect === "impala" || draft.url) return null;
   return "password";
 }
 
@@ -380,6 +396,7 @@ export function inferDialectFromTarget(raw: string): DbDialect | null {
   if (lower.startsWith("clickhouse://") || lower.startsWith("clickhouses://")) return "clickhouse";
   if (lower.startsWith("libsql://") || lower.includes(".turso.io")) return "libsql";
   if (lower.startsWith("mssql://") || lower.startsWith("sqlserver://")) return "mssql";
+  if (lower.startsWith("impala://") || lower.startsWith("impalas://")) return "impala";
   if (lower.startsWith("duckdb://") || /\.(?:duckdb|ddb)$/i.test(lower)) return "duckdb";
   if (lower.startsWith("sqlite://") || lower.startsWith("sqlite3://") || lower === ":memory:" || /\.(?:sqlite|sqlite3|db)$/i.test(lower)) {
     return "sqlite";

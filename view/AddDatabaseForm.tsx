@@ -2,6 +2,7 @@ import { useState, type KeyboardEvent } from "react";
 import {
   DIALECT_META,
   inferDialectFromTarget,
+  isAlwaysReadOnly,
   takesTlsMode,
   type ConnectionDraft,
   type DbDialect,
@@ -11,7 +12,7 @@ import {
 import { errorText, sendAction } from "./bridge.ts";
 import { TextWithCode } from "./TextWithCode.tsx";
 
-const ALL_DIALECTS: DbDialect[] = ["postgres", "mysql", "mariadb", "sqlite", "clickhouse", "duckdb", "libsql", "mssql"];
+const ALL_DIALECTS: DbDialect[] = ["postgres", "mysql", "mariadb", "sqlite", "clickhouse", "duckdb", "libsql", "mssql", "impala"];
 
 type TargetMode = "url" | "host";
 
@@ -40,7 +41,7 @@ function isFileDialect(dialect: DbDialect): boolean {
 }
 
 function reachableByHost(dialect: DbDialect): boolean {
-  return !isFileDialect(dialect) && dialect !== "libsql";
+  return !isFileDialect(dialect) && dialect !== "libsql" && dialect !== "impala";
 }
 
 function wireProtocolOf(dialect: DbDialect): DbDialect {
@@ -70,6 +71,8 @@ export function AddDatabaseForm({ initial, onSaved, onClose }: AddDatabaseFormPr
   const focusesFirstField = !initial;
 
   const usesHost = reachableByHost(dialect) && mode === "host";
+  const lockedReadOnly = isAlwaysReadOnly(dialect);
+  const effectiveReadOnly = lockedReadOnly || readOnly;
   const busy = status?.tone === "busy";
 
   const edit = <T,>(set: (value: T) => void, value: T) => {
@@ -110,7 +113,7 @@ export function AddDatabaseForm({ initial, onSaved, onClose }: AddDatabaseFormPr
         : { url: url.trim() }),
     ...(dialect === "libsql" && token.trim() ? { authToken: token.trim() } : {}),
     ...(takesTlsMode(dialect) && tls ? { tls } : {}),
-    readOnly,
+    readOnly: effectiveReadOnly,
   });
 
   const test = async () => {
@@ -179,8 +182,8 @@ export function AddDatabaseForm({ initial, onSaved, onClose }: AddDatabaseFormPr
           </select>
         )}
         <input type="text" className="inline-input" placeholder="Name (optional)" value={name} onChange={(e) => setName(e.target.value)} />
-        <label className="inline-check">
-          <input type="checkbox" checked={readOnly} onChange={(e) => setReadOnly(e.target.checked)} />
+        <label className="inline-check" title={lockedReadOnly ? `${DIALECT_META[dialect].label} connections are always read-only` : undefined}>
+          <input type="checkbox" checked={effectiveReadOnly} disabled={lockedReadOnly} onChange={(e) => setReadOnly(e.target.checked)} />
           Read-only
         </label>
       </div>

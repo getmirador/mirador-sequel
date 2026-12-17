@@ -16,6 +16,7 @@
     "@codemirror/state": "^6.7.6",
     "@codemirror/view": "^6.44.3",
     "@lezer/highlight": "^1.2.5",
+    "hive-driver": "1.0.1",
     "react": "19",
     "react-dom": "19",
     "tedious": "^19.0.0"

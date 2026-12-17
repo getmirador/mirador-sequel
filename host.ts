@@ -31,7 +31,7 @@ import {
 const controller = new SequelController();
 let bgContext: PluginBackgroundContext | null = null;
 
-const VALID_DIALECTS = new Set<DbDialect>(["postgres", "mysql", "mariadb", "sqlite", "clickhouse", "duckdb", "libsql", "mssql"]);
+const VALID_DIALECTS = new Set<DbDialect>(["postgres", "mysql", "mariadb", "sqlite", "clickhouse", "duckdb", "libsql", "mssql", "impala"]);
 
 function asDialect(value: unknown): DbDialect | undefined {
   return typeof value === "string" && VALID_DIALECTS.has(value as DbDialect) ? (value as DbDialect) : undefined;
@@ -151,9 +151,9 @@ function proposalIdOf(item: PluginItem<SequelCanvasItemData>): string {
 const host: CanvasHost<SequelCanvasItemData> = {
   guidance: {
     summary:
-      "multi-database SQL workbench (PostgreSQL, MySQL, MariaDB, SQLite, ClickHouse, DuckDB, LibSQL/Turso, SQL Server), interactive ER schema graphs, read-only queries, EXPLAIN plans, and transactional dry-run row-diff approvals; when inspecting schemas, querying databases, optimizing SQL, proposing data/schema changes, or adding a database connection.",
+      "multi-database SQL workbench (PostgreSQL, MySQL, MariaDB, SQLite, ClickHouse, DuckDB, LibSQL/Turso, SQL Server, Impala), interactive ER schema graphs, read-only queries, EXPLAIN plans, and transactional dry-run row-diff approvals; when inspecting schemas, querying databases, optimizing SQL, proposing data/schema changes, or adding a database connection.",
     instructions:
-      "Sequel discovers workspace databases (.sqlite/.duckdb files, .env URLs, docker-compose services) and connects across PostgreSQL, MySQL, MariaDB, SQLite, ClickHouse, DuckDB, LibSQL/Turso, and SQL Server while keeping credentials host-only. Start with db_connections or db_schema to see tables, columns, and foreign keys. When the database isn't listed, call db_add_connection with its host, port, database, username and TLS mode (never a password): it publishes an Add database card where the user types the password and saves it, and you hear the new connection's id. Then run strictly read-only SELECTs with db_query; inspect bottlenecks with db_explain; and ALWAYS propose writes/DDL through db_propose, which dry-runs inside BEGIN…ROLLBACK (or on a SQLite/DuckDB copy) and publishes a before/after row-diff card for the user to Apply or Reject. Call plugin_guide({ plugin: \"sequel\" }) for full guidance.",
+      "Sequel discovers workspace databases (.sqlite/.duckdb files, .env URLs, docker-compose services) and connects across PostgreSQL, MySQL, MariaDB, SQLite, ClickHouse, DuckDB, LibSQL/Turso, SQL Server, and Impala (read-only) while keeping credentials host-only. Start with db_connections or db_schema to see tables, columns, and foreign keys. When the database isn't listed, call db_add_connection with its host, port, database, username and TLS mode (never a password) — or url for LibSQL/Impala: it publishes an Add database card where the user finishes and saves it, and you hear the new connection's id. Then run strictly read-only SELECTs with db_query; inspect bottlenecks with db_explain; and ALWAYS propose writes/DDL through db_propose, which dry-runs inside BEGIN…ROLLBACK (or on a SQLite/DuckDB copy) and publishes a before/after row-diff card for the user to Apply or Reject. Call plugin_guide({ plugin: \"sequel\" }) for full guidance.",
     often:
       "When the user asks about database tables, data rows, query performance, or data fixes, use Sequel's db_schema, db_query, db_explain, and db_propose tools so results render visually on the canvas instead of ASCII tables.",
   },
@@ -213,7 +213,7 @@ const host: CanvasHost<SequelCanvasItemData> = {
   tools: {
     db_connections: {
       description:
-        "List all auto-discovered and manually saved database connections in this workspace (SQLite, PostgreSQL, MySQL, MariaDB, ClickHouse, DuckDB, LibSQL/Turso, SQL Server). Credentials are always redacted.",
+        "List all auto-discovered and manually saved database connections in this workspace (SQLite, PostgreSQL, MySQL, MariaDB, ClickHouse, DuckDB, LibSQL/Turso, SQL Server, Impala). Credentials are always redacted.",
       input: {
         type: "object",
         properties: {
@@ -259,7 +259,7 @@ const host: CanvasHost<SequelCanvasItemData> = {
           url: {
             type: "string",
             description:
-              "Connection URL, for a database that needs no password or for LibSQL/Turso (the user types the token). A URL with a password or token in it is refused.",
+              "Connection URL, for a database that needs no password, for LibSQL/Turso (the user types the token), or for Impala (e.g. impala://host:21050/default?auth=kerberos&tls=require&ca=/path/to/ca.pem). A URL with a password or token in it is refused.",
           },
           filePath: { type: "string", description: "SQLite or DuckDB file, absolute or relative to the workspace folder." },
           readOnly: { type: "boolean", description: "Ticks Read-only on the card, such as for a shared or production database." },

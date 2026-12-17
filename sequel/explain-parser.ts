@@ -411,6 +411,186 @@ export function parseMssqlExplain(lines: string[]): ExplainPlan {
   };
 }
 
+const IMPALA_OP_LINE =
+  /^([ |]*?)(\|--)?((?:F\d+:PLAN FRAGMENT|\d+:[A-Z][A-Z0-9 _-]*|(?:PLAN-ROOT|DATASTREAM|WRITE|MULTI DATA|JOIN BUILD)\s+SINK).*)$/;
+const IMPALA_SCAN_BRACKET = /^(\d+:SCAN\s+[A-Z0-9_]+)\s+\[([^\]]+)\](.*)$/;
+const IMPALA_CARDINALITY = /\bcardinality=([0-9]+(?:\.[0-9]+)?)\s*([KMBGT])?\b/i;
+const IMPALA_HEADER_KEY = /^(?:Max Per-Host|Per-Host|Dedicated Coordinator|WARNING:|Estimated Per-Host|Memory=)/i;
+
+function parseImpalaCardinality(text: string): number | undefined {
+  const match = IMPALA_CARDINALITY.exec(text);
+  if (!match) return undefined;
+  const value = Number(match[1]);
+  if (!Number.isFinite(value)) return undefined;
+  const unit = (match[2] ?? "").toUpperCase();
+  const multiplier =
+    unit === "K" ? 1e3 : unit === "M" ? 1e6 : unit === "B" || unit === "G" ? 1e9 : unit === "T" ? 1e12 : 1;
+  return Math.round(value * multiplier);
+}
+
+function parseImpalaOperator(body: string): { operation: string; relation?: string; alias?: string; detail?: string } {
+  const scan = IMPALA_SCAN_BRACKET.exec(body);
+  if (!scan) return { operation: body };
+  const operation = scan[1]!.trim();
+  const bracket = scan[2]!.trim();
+  const trailing = scan[3]?.trim() || undefined;
+  const segments = bracket.split(",").map((s) => s.trim()).filter(Boolean);
+  const targetTokens = (segments[0] ?? "").split(/\s+/).filter(Boolean);
+  const relation = targetTokens[0];
+  const rawAlias = targetTokens[1];
+  const tableOnly = relation?.includes(".") ? relation.split(".").pop() : relation;
+  const alias = rawAlias && rawAlias !== relation && rawAlias !== tableOnly ? rawAlias : undefined;
+  const modifiers = [...segments.slice(1), ...(trailing ? [trailing] : [])].join(", ") || undefined;
+  return { operation, relation, alias, detail: modifiers };
+}
+
+/** Parses Apache Impala `EXPLAIN` text trees (headers, missing-stats warnings, vertical & `|--` branches, scan relations, and cardinalities). */
+export function parseImpalaExplain(lines: string[]): ExplainPlan {
+  const rawLines = lines.flatMap((line) => line.split(/\r?\n/)).map((line) => line.replace(/\r$/, ""));
+  const cleanLines = rawLines.filter((line) => line.trim().length > 0);
+  if (cleanLines.length === 0) return parseTextExplain("impala", []);
+
+  const warnings: string[] = [];
+  const headerNotes: string[] = [];
+  const roots: ExplainNode[] = [];
+  const activeByCol = new Map<number, ExplainNode>();
+  const detailLinesByNode = new Map<ExplainNode, string[]>();
+  const allNodes: ExplainNode[] = [];
+
+  let inTree = false;
+  let lastNode: ExplainNode | null = null;
+  let pendingWarningIdx: number | null = null;
+
+  for (let i = 0; i < rawLines.length; i++) {
+    const line = rawLines[i]!;
+    const trimmed = line.trim();
+    if (!trimmed) {
+      pendingWarningIdx = null;
+      continue;
+    }
+
+    const opMatch = IMPALA_OP_LINE.exec(line);
+    if (opMatch) {
+      inTree = true;
+      pendingWarningIdx = null;
+      const prefix = opMatch[1] ?? "";
+      const branch = opMatch[2] ?? "";
+      const body = opMatch[3]!.trim();
+      const pipeCol = prefix.length;
+      const opCol = pipeCol + branch.length;
+
+      const parsed = parseImpalaOperator(body);
+      const isFragment = /^F\d+:PLAN FRAGMENT/i.test(body);
+      const isNestedLoop = /NESTED LOOP JOIN/i.test(parsed.operation);
+      const nodeWarning = isNestedLoop ? "Nested loop join (cross or inequality join)" : undefined;
+      if (nodeWarning) warnings.push(nodeWarning);
+
+      const node: ExplainNode = {
+        id: `impala-${allNodes.length + 1}`,
+        operation: parsed.operation,
+        relation: parsed.relation,
+        alias: parsed.alias,
+        warning: nodeWarning,
+        children: [],
+      };
+      allNodes.push(node);
+      const details: string[] = [];
+      if (parsed.detail) details.push(parsed.detail);
+      detailLinesByNode.set(node, details);
+
+      if (isFragment) {
+        activeByCol.clear();
+        roots.push(node);
+        activeByCol.set(opCol, node);
+      } else if (branch) {
+        // Branch `|--` attaches to the operator at the pipe's column and starts a new sub-column at opCol.
+        for (const col of [...activeByCol.keys()]) {
+          if (col > pipeCol) activeByCol.delete(col);
+        }
+        const parent = activeByCol.get(pipeCol);
+        if (parent) parent.children.push(node);
+        else roots.push(node);
+        activeByCol.set(opCol, node);
+      } else {
+        // Vertical continuation attaches to the active operator at the same column (or nearest outer column).
+        for (const col of [...activeByCol.keys()]) {
+          if (col > opCol) activeByCol.delete(col);
+        }
+        let parent = activeByCol.get(opCol);
+        if (!parent) {
+          const outerCols = [...activeByCol.keys()].filter((c) => c < opCol).sort((a, b) => b - a);
+          if (outerCols.length > 0) parent = activeByCol.get(outerCols[0]!);
+        }
+        if (parent) parent.children.push(node);
+        else roots.push(node);
+        activeByCol.set(opCol, node);
+      }
+
+      lastNode = node;
+      continue;
+    }
+
+    if (!inTree) {
+      if (/^WARNING:/i.test(trimmed)) {
+        const text = trimmed.replace(/^WARNING:\s*/i, "").trim();
+        warnings.push(text);
+        pendingWarningIdx = warnings.length - 1;
+      } else if (pendingWarningIdx !== null && !IMPALA_HEADER_KEY.test(trimmed)) {
+        warnings[pendingWarningIdx] = `${warnings[pendingWarningIdx]} ${trimmed}`;
+        pendingWarningIdx = null;
+      } else {
+        pendingWarningIdx = null;
+        if (IMPALA_HEADER_KEY.test(trimmed)) headerNotes.push(trimmed);
+      }
+      continue;
+    }
+
+    // Pure vertical connector line (`|`, `|  |`, etc.) carries no detail text.
+    if (/^[|\s]+$/.test(line)) continue;
+
+    if (lastNode) {
+      const detail = line.replace(/^[|\s]+/, "").trim();
+      if (detail) {
+        detailLinesByNode.get(lastNode)?.push(detail);
+        const est = parseImpalaCardinality(detail);
+        if (est !== undefined) lastNode.estimatedRows = est;
+      }
+    }
+  }
+
+  if (roots.length === 0) return parseTextExplain("impala", cleanLines);
+
+  if (headerNotes.length > 0 && roots[0]) {
+    roots[0].note = headerNotes.join(" · ");
+  }
+
+  for (const node of allNodes) {
+    const details = detailLinesByNode.get(node) ?? [];
+    if (details.length > 0) node.detail = details.join(" · ");
+
+    if (!node.warning && /^\d+:SCAN\s+/i.test(node.operation)) {
+      const joined = details.join("\n");
+      const partMatch = /\bpartitions=(\d+)\/(\d+)\b/i.exec(joined);
+      const isPartitionPruned = Boolean(partMatch && Number(partMatch[1]) < Number(partMatch[2]));
+      const hasPredicates = /\bpredicates:/i.test(joined) || /\bruntime filters:/i.test(joined) || isPartitionPruned;
+      const isEmptyScan = /\bfiles=0\b/i.test(joined) || node.estimatedRows === 0;
+      if (!hasPredicates && !isEmptyScan) {
+        const warn = `Full scan without predicates on ${node.relation ?? "table"}`;
+        node.warning = warn;
+        warnings.push(warn);
+      }
+    }
+  }
+
+  return {
+    dialect: "impala",
+    analyzed: false,
+    warnings,
+    root: roots,
+    rawText: cleanLines.join("\n"),
+  };
+}
+
 /** Parses generic indented text EXPLAIN output (ClickHouse, DuckDB). */
 export function parseTextExplain(dialect: DbDialect, lines: string[]): ExplainPlan {
   const warnings: string[] = [];
