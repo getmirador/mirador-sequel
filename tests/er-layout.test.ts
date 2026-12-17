@@ -141,6 +141,23 @@ const tableWith = (name: string, columns: ColumnInfo[], references: TableInfo["f
   indexes: [],
 });
 
+/** Six to 45 tables from `seed`, each with up to three foreign keys, a quarter of them to any table, so cycles and self-references abound. */
+function tangledSchema(seed: number): TableInfo[] {
+  let state = seed >>> 0;
+  const random = () => (state = (state * 1664525 + 1013904223) >>> 0) / 2 ** 32;
+  const count = 6 + Math.floor(random() * 40);
+  const names = Array.from({ length: count }, (_, index) => `t${index}`);
+  return names.map((name, index) => {
+    const references = Array.from({ length: Math.floor(random() * 4) }, (_, k) => {
+      const anywhere = random() < 0.25 || index === 0;
+      const refTable = names[Math.floor(random() * (anywhere ? count : index))]!;
+      return { column: `fk${k}`, refTable, refColumn: random() < 0.8 ? "id" : "code" };
+    });
+    const columns = [column("id", true), column("code"), ...references.map((reference) => column(reference.column)), ...fillerColumns(Math.floor(random() * 8), "c")];
+    return tableWith(name, columns, references);
+  });
+}
+
 describe("the ER graph's layout", () => {
   test("a schema with hub tables, a cycle, a self-reference and unlinked tables lays out with no overlaps and no line through a card", () => {
     const layout = layoutErGraph(hubSchema());
@@ -196,6 +213,32 @@ describe("the ER graph's layout", () => {
     const tags = cardNamed(layout, "tags");
     expect(tags.shownCols.map((shown) => shown.name)).toContain("slug");
     expect(edgeFrom(layout, "posts.tag_slug → tags.slug").points.at(-1)!.y).toBe(rowCenterY(tags, "slug"));
+  });
+
+  test("in tangled schemas, full of cycles, no line runs along another's stretch or comes near a card", () => {
+    for (let seed = 1; seed <= 300; seed++) {
+      const layout = layoutErGraph(tangledSchema(seed));
+      expectSoundGeometry(layout);
+      expectSeparateLanes(layout);
+    }
+  });
+
+  test("lines crossing neighbouring columns through gaps at one height keep to their own stretch in the channel between", () => {
+    const schemasWithAlignedGaps = [832, 1162, 1483, 1883, 2885];
+    for (const seed of schemasWithAlignedGaps) {
+      const layout = layoutErGraph(tangledSchema(seed));
+      expectSoundGeometry(layout);
+      expectSeparateLanes(layout);
+    }
+  });
+
+  test("lines that would each need their lane left of the other's still get lanes, so the layout finishes", () => {
+    const schemasWithLanesAskedInACircle = [509, 966];
+    for (const seed of schemasWithLanesAskedInACircle) {
+      const layout = layoutErGraph(tangledSchema(seed));
+      expectSoundGeometry(layout);
+      expectSeparateLanes(layout);
+    }
   });
 
   test("a long chain wraps into bands instead of one long row, and its lines still stay clear of the cards", () => {

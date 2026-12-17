@@ -16,6 +16,7 @@ const ORDERING_SWEEPS = 4;
 const COLUMN_OVERFILL = 1.15;
 const CORNER_RADIUS = 6;
 const ROW_NUDGE = ROW_H / 4;
+const SAME_HEIGHT = LANE_GAP / 2;
 const MIN_WIDTH = 540;
 const MIN_HEIGHT = 360;
 
@@ -317,7 +318,7 @@ function preferredY(slot: Slot, towardY: number): number {
 }
 
 /** Plans each line through the free space: the channels between columns, the gaps between cards, and the corridors between bands. */
-function planRoutes(links: Link[], bands: Band[]): { routes: Route[]; slots: Slot[] } {
+function planRoutes(links: Link[], bands: Band[]): { routes: Route[]; corridors: Slot[]; gaps: Slot[][][] } {
   const corridors: Slot[] = [
     { lo: 0, hi: bands[0]!.top, isCorridor: true, uses: [] },
     ...bands.map((band, index) => ({ lo: band.bottom, hi: bands[index + 1]?.top ?? band.bottom + CORRIDOR_H, isCorridor: true, uses: [] })),
@@ -392,7 +393,7 @@ function planRoutes(links: Link[], bands: Band[]): { routes: Route[]; slots: Slo
     const channelUses = channels.map((channel) => ({ channel, group, x: channelCenterX(channel) }));
     return { link, start: { x: startX, y: startY }, end: { x: endX, y: endY }, channels: channelUses, slots: slotUses };
   });
-  return { routes, slots: [...corridors, ...gaps.flat(2)] };
+  return { routes, corridors, gaps };
 }
 
 /**
@@ -415,56 +416,166 @@ function separateSourceEnds(routes: Route[]) {
 /** The heights a route runs at, from its start through each slot to its end: channel `i` takes it from the `i`th to the next. */
 const heightsAlong = (route: Route) => [route.start.y, ...route.slots.map((use) => use.y), route.end.y];
 
-/** Lines to the same row share a lane; other lines get lanes of their own wherever their spans overlap. */
-function assignChannelLanes(routes: Route[]) {
-  const byChannel = new Map<number, { use: ChannelUse; from: number; to: number }[]>();
+/** Where a line turns between its lane in a channel and the column on one `side` of it (-1 left, 1 right). */
+interface ChannelEnd {
+  y: number;
+  side: number;
+}
+
+/** The lines in one channel that run to the same row, sharing a lane. */
+interface ChannelGroup {
+  from: number;
+  to: number;
+  uses: ChannelUse[];
+  ends: ChannelEnd[];
+}
+
+function channelGroupsOf(routes: Route[]): Map<number, ChannelGroup[]> {
+  const byChannel = new Map<number, Map<string, ChannelGroup>>();
   routes.forEach((route) => {
     const heights = heightsAlong(route);
-    route.channels.forEach((use, index) =>
-      pushInto(byChannel, use.channel, { use, from: Math.min(heights[index]!, heights[index + 1]!), to: Math.max(heights[index]!, heights[index + 1]!) }),
-    );
-  });
-  byChannel.forEach((spans, channel) => {
-    const groups = new Map<string, { from: number; to: number; uses: ChannelUse[] }>();
-    spans.forEach(({ use, from, to }) => {
+    const turnXs = [route.start.x, ...route.channels.map((use) => channelCenterX(use.channel)), route.end.x];
+    route.channels.forEach((use, index) => {
+      const center = channelCenterX(use.channel);
+      const [fromY, toY] = [heights[index]!, heights[index + 1]!];
+      const ends = [
+        { y: fromY, side: Math.sign(turnXs[index]! - center) },
+        { y: toY, side: Math.sign(turnXs[index + 2]! - center) },
+      ];
+      const groups = byChannel.get(use.channel) ?? byChannel.set(use.channel, new Map()).get(use.channel)!;
       const group = groups.get(use.group);
       if (group) {
-        group.from = Math.min(group.from, from);
-        group.to = Math.max(group.to, to);
+        group.from = Math.min(group.from, fromY, toY);
+        group.to = Math.max(group.to, fromY, toY);
         group.uses.push(use);
-      } else groups.set(use.group, { from, to, uses: [use] });
+        group.ends.push(...ends);
+      } else groups.set(use.group, { from: Math.min(fromY, toY), to: Math.max(fromY, toY), uses: [use], ends });
     });
-    const laneEnds: number[] = [];
-    const lanes = [...groups.values()]
-      .sort((a, b) => a.from - b.from || a.to - b.to)
-      .map((group) => {
-        const free = laneEnds.findIndex((end) => end + LANE_GAP <= group.from);
-        const lane = free >= 0 ? free : laneEnds.length;
-        laneEnds[lane] = group.to;
-        return { group, lane };
-      });
-    const spacing = laneEnds.length > 1 ? Math.min(LANE_GAP, (CHANNEL_W - 2 * LANE_MARGIN) / (laneEnds.length - 1)) : 0;
-    lanes.forEach(({ group, lane }) => {
-      const x = channelCenterX(channel) + (lane - (laneEnds.length - 1) / 2) * spacing;
-      group.uses.forEach((use) => (use.x = x));
+  });
+  return new Map([...byChannel].map(([channel, groups]) => [channel, [...groups.values()]]));
+}
+
+/**
+ * Pairs of groups where `left` turns off to the left within SAME_HEIGHT of a height where `right` turns off to the right, so
+ * the two run together unless `left` has the lane further left; nearest first.
+ */
+function opposingTurns(groups: ChannelGroup[]): { left: ChannelGroup; right: ChannelGroup; apart: number }[] {
+  const turnsTo = (side: number) =>
+    groups.flatMap((group) => group.ends.filter((end) => end.side === side).map((end) => ({ group, y: end.y }))).sort((a, b) => a.y - b.y);
+  const rightTurns = turnsTo(1);
+  const nearest = new Map<ChannelGroup, Map<ChannelGroup, number>>();
+  let firstNear = 0;
+  for (const turn of turnsTo(-1)) {
+    while (firstNear < rightTurns.length && rightTurns[firstNear]!.y <= turn.y - SAME_HEIGHT) firstNear++;
+    for (let index = firstNear; index < rightTurns.length && rightTurns[index]!.y < turn.y + SAME_HEIGHT; index++) {
+      const { group: right, y } = rightTurns[index]!;
+      if (right === turn.group) continue;
+      const fromLeft = nearest.get(turn.group) ?? nearest.set(turn.group, new Map()).get(turn.group)!;
+      fromLeft.set(right, Math.min(fromLeft.get(right) ?? Infinity, Math.abs(turn.y - y)));
+    }
+  }
+  return [...nearest]
+    .flatMap(([left, rights]) => [...rights].map(([right, apart]) => ({ left, right, apart })))
+    .sort((a, b) => a.apart - b.apart);
+}
+
+/** Which groups must lie left of each group, nearest turns first; one that would contradict those already taken is left out. */
+function leftNeighboursOf(groups: ChannelGroup[]): Map<ChannelGroup, ChannelGroup[]> {
+  const leftNeighbours = new Map(groups.map((group): [ChannelGroup, ChannelGroup[]] => [group, []]));
+  const rightNeighbours = new Map(groups.map((group): [ChannelGroup, ChannelGroup[]] => [group, []]));
+  const mustLieRightOf = (group: ChannelGroup, other: ChannelGroup, seen = new Set<ChannelGroup>()): boolean =>
+    rightNeighbours.get(other)!.some((next) => next === group || (!seen.has(next) && seen.add(next) && mustLieRightOf(group, next, seen)));
+  opposingTurns(groups).forEach(({ left, right }) => {
+    if (mustLieRightOf(left, right)) return;
+    leftNeighbours.get(right)!.push(left);
+    rightNeighbours.get(left)!.push(right);
+  });
+  return leftNeighbours;
+}
+
+/** Fills lanes from the left, each with the earliest-starting groups that fit and whose left neighbours already have a lane. */
+function lanesFor(groups: ChannelGroup[]): ChannelGroup[][] {
+  const leftNeighbours = leftNeighboursOf(groups);
+  const placed = new Set<ChannelGroup>();
+  const lanes: ChannelGroup[][] = [];
+  let pending = [...groups].sort((a, b) => a.from - b.from || a.to - b.to);
+  while (pending.length > 0) {
+    const lane: ChannelGroup[] = [];
+    for (const group of pending) {
+      const fits = lane.length === 0 || lane.at(-1)!.to + LANE_GAP <= group.from;
+      if (fits && leftNeighbours.get(group)!.every((neighbour) => placed.has(neighbour))) lane.push(group);
+    }
+    lane.forEach((group) => placed.add(group));
+    pending = pending.filter((group) => !placed.has(group));
+    lanes.push(lane);
+  }
+  return lanes;
+}
+
+/**
+ * Lines to the same row share a lane; other lines get lanes of their own wherever their spans overlap, ordered so that no
+ * line's turn into a column runs along another line's turn at the same height.
+ */
+function assignChannelLanes(routes: Route[]) {
+  channelGroupsOf(routes).forEach((groups, channel) => {
+    const lanes = lanesFor(groups);
+    const spacing = lanes.length > 1 ? Math.min(LANE_GAP, (CHANNEL_W - 2 * LANE_MARGIN) / (lanes.length - 1)) : 0;
+    lanes.forEach((lane, index) => {
+      const x = channelCenterX(channel) + (index - (lanes.length - 1) / 2) * spacing;
+      lane.forEach((group) => group.uses.forEach((use) => (use.x = x)));
     });
   });
 }
 
-function spreadSlotLanes(slot: Slot) {
+/**
+ * Heights for the groups crossing a gap, in order, each near the height it wants and `spacing` apart, keeping clear of the
+ * heights other lines take through the gaps beside it, since two lines crossing neighbouring columns at one height would
+ * meet in the channel between them.
+ */
+function gapHeights(groups: SlotUse[][], lo: number, hi: number, spacing: number, usesBeside: SlotUse[]): number[] {
+  const ascending = [...usesBeside].sort((a, b) => a.y - b.y);
+  const descending = [...ascending].reverse();
+  const clearOfOthers = (index: number, y: number, beside: SlotUse[], step: number) =>
+    beside.reduce((free, use) => (use.group !== groups[index]![0]!.group && Math.abs(use.y - free) < SAME_HEIGHT ? use.y + step * SAME_HEIGHT : free), y);
+  const ys = groups.map((group) => clamp(group[0]!.desired, lo, hi));
+  for (let index = 1; index < ys.length; index++) ys[index] = Math.max(ys[index]!, ys[index - 1]! + spacing);
+  for (let index = ys.length - 1; index >= 0; index--) ys[index] = Math.min(ys[index]!, (ys[index + 1] ?? hi + spacing) - spacing);
+  ys.forEach((y, index) => {
+    const floor = index > 0 ? ys[index - 1]! + spacing : lo;
+    const ceiling = index < ys.length - 1 ? ys[index + 1]! - spacing : hi;
+    const clear = [clearOfOthers(index, y, ascending, 1), clearOfOthers(index, y, descending, -1)].filter((free) => free >= floor && free <= ceiling);
+    ys[index] = clear.sort((a, b) => Math.abs(a - y) - Math.abs(b - y))[0] ?? y;
+  });
+  return ys;
+}
+
+function spreadSlotLanes(slot: Slot, usesBeside: SlotUse[]) {
+  if (slot.uses.length === 0) return;
   const groups = new Map<string, SlotUse[]>();
   slot.uses.forEach((use) => pushInto(groups, use.group, use));
-  const ordered = [...groups.values()].sort((a, b) => a[0]!.desired - b[0]!.desired);
+  const usesAlongside = usesBeside.filter((use) => use.y > slot.lo - SAME_HEIGHT && use.y < slot.hi + SAME_HEIGHT);
+  const heightBeside = new Map(usesAlongside.map((use) => [use.group, use.y]));
+  const keptBeside = (group: SlotUse[]) => heightBeside.get(group[0]!.group) ?? group[0]!.desired;
+  const ordered = [...groups.values()].sort((a, b) => keptBeside(a) - keptBeside(b) || a[0]!.desired - b[0]!.desired);
   const margin = Math.min(LANE_MARGIN, (slot.hi - slot.lo) / 4);
   const lo = slot.lo + margin;
   const hi = slot.hi - margin;
   const spacing = ordered.length > 1 ? Math.min(LANE_GAP, (hi - lo) / (ordered.length - 1)) : 0;
   const ys = slot.isCorridor
     ? ordered.map((_, index) => (lo + hi) / 2 + (index - (ordered.length - 1) / 2) * spacing)
-    : ordered.map((group) => clamp(group[0]!.desired, lo, hi));
-  if (!slot.isCorridor) for (let index = 1; index < ys.length; index++) ys[index] = Math.max(ys[index]!, ys[index - 1]! + spacing);
-  for (let index = ys.length - 1; index >= 0; index--) ys[index] = Math.min(ys[index]!, (ys[index + 1] ?? hi + spacing) - spacing);
+    : gapHeights(ordered, lo, hi, spacing, usesAlongside);
   ordered.forEach((group, index) => group.forEach((use) => (use.y = ys[index]!)));
+}
+
+/** Spreads the lines through every slot, a band's gaps column by column, so each can keep clear of the column on its left. */
+function spreadAllSlotLanes(corridors: Slot[], gaps: Slot[][][]) {
+  corridors.forEach((slot) => spreadSlotLanes(slot, []));
+  gaps.forEach((columns) =>
+    columns.forEach((column, index) => {
+      const usesOnLeft = (columns[index - 1] ?? []).flatMap((slot) => slot.uses);
+      column.forEach((slot) => spreadSlotLanes(slot, usesOnLeft));
+    }),
+  );
 }
 
 function withoutRedundantPoints(points: Point[]): Point[] {
@@ -537,9 +648,9 @@ export function layoutErGraph(tables: TableInfo[]): ErLayout {
   const widestBand = Math.max(0, ...bands.map((band) => band.columns.length));
   placeUnlinked(unlinked, bands.length > 0 ? bands.at(-1)!.bottom + CORRIDOR_H : PAD, widestBand);
 
-  const { routes, slots } = bands.length > 0 ? planRoutes(links, bands) : { routes: [], slots: [] };
+  const { routes, corridors, gaps } = bands.length > 0 ? planRoutes(links, bands) : { routes: [], corridors: [], gaps: [] };
   separateSourceEnds(routes);
-  slots.forEach(spreadSlotLanes);
+  spreadAllSlotLanes(corridors, gaps);
   assignChannelLanes(routes);
 
   const cards = [...bands.flatMap((band) => band.columns.flat()), ...unlinked.sort((a, b) => a.y - b.y || a.x - b.x)];
