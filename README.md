@@ -1,6 +1,6 @@
 # Sequel for Mirador
 
-A [Mirador](https://github.com/sodre90/mirador) plugin bringing a **multi-database SQL workbench**, **interactive ER schema graph**, **visual EXPLAIN tree**, and **transactional dry-run row-diff approvals** right beside your coding agent.
+A [Mirador](https://github.com/getmirador/mirador) plugin bringing a **multi-database SQL workbench**, **interactive ER schema graph**, **visual EXPLAIN tree**, and **transactional dry-run row-diff approvals** right beside your coding agent.
 
 ## Supported Databases
 
