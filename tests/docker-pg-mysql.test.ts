@@ -133,6 +133,12 @@ describe.skipIf(!RUN_PG)("Sequel live Docker PostgreSQL integration", () => {
     }
   });
 
+  test("PostgreSQL: a new table and its first rows can be tried", async () => {
+    const dry = await pgAdapter.dryRunMutation(pgConn, "CREATE TABLE fresh (id INT PRIMARY KEY); INSERT INTO fresh VALUES (1)");
+    expect(dry).toMatchObject({ dryRunMode: "transaction-rollback", insertedCount: 1 });
+    expect(await pgAdapter.dryRunMutation(pgConn, "DROP TABLE kept; UPDATE shown SET id = 3")).toMatchObject({ updatedCount: 1 });
+  });
+
   test("PostgreSQL: nothing of a proposal is written before it is approved", async () => {
     await pgAdapter.applyMutation(pgConn, "CREATE TABLE proposed (id INT); INSERT INTO proposed VALUES (1)");
     for (const sql of [

@@ -629,10 +629,10 @@ export class BunSqlAdapter implements DbAdapter {
       await tx.unsafe(`SET LOCAL statement_timeout = '15000ms'`);
     }
 
-    // A table may not exist yet, or no more.
+    // A table may not exist yet, or no more; in a savepoint, asking for it doesn't end the PostgreSQL transaction.
     const rowsNowIn = (ref: { schema?: string; table: string }) =>
       tx
-        .unsafe(`SELECT * FROM ${quoteRef(ref)} LIMIT ${SNAPSHOT_CAP}`)
+        .savepoint((savepoint) => savepoint.unsafe(`SELECT * FROM ${quoteRef(ref)} LIMIT ${SNAPSHOT_CAP}`))
         .then(toRowArray)
         .catch((): Record<string, unknown>[] => []);
 
