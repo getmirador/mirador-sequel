@@ -12,7 +12,7 @@ import {
   type SchemaInfo,
   type TableInfo,
 } from "../model.ts";
-import { analyzeSql, parseMutationTarget, splitStatements } from "../sql-guard.ts";
+import { analyzeSql, parseMutationTarget, splitStatements, SQL_LEXING } from "../sql-guard.ts";
 import type { ApplyResult, DbAdapter, DryRunResult, QueryOptions } from "./types.ts";
 
 const DEFAULT_MAX_ROWS = 200;
@@ -157,7 +157,7 @@ export class LibSqlAdapter implements DbAdapter {
   }
 
   async runReadOnlyQuery(conn: ConnectionSecret, sql: string, options: QueryOptions = {}): Promise<QueryResult> {
-    const analysis = analyzeSql(sql);
+    const analysis = analyzeSql(sql, SQL_LEXING[this.dialect]);
     if (!analysis.isReadOnly) throw new Error(analysis.reason ?? "Only read-only queries are allowed in db_query.");
     if (analysis.statements.length !== 1) throw new Error("db_query runs one read-only statement at a time.");
 
@@ -178,7 +178,7 @@ export class LibSqlAdapter implements DbAdapter {
   }
 
   async explainQuery(conn: ConnectionSecret, sql: string): Promise<ExplainPlan> {
-    const analysis = analyzeSql(sql);
+    const analysis = analyzeSql(sql, SQL_LEXING[this.dialect]);
     if (!analysis.isReadOnly || analysis.statements.length !== 1) throw new Error("EXPLAIN requires a single read-only query.");
     const targetSql = analysis.statements[0]!.replace(/^EXPLAIN(?:\s+QUERY\s+PLAN)?\s+/i, "");
     const [res] = await execHrana(conn, [`EXPLAIN QUERY PLAN ${targetSql}`]);
@@ -186,9 +186,9 @@ export class LibSqlAdapter implements DbAdapter {
   }
 
   async dryRunMutation(_conn: ConnectionSecret, sql: string): Promise<DryRunResult> {
-    const statements = splitStatements(sql);
+    const statements = splitStatements(sql, SQL_LEXING[this.dialect]);
     const affectedTables = Array.from(
-      new Set(statements.map(parseMutationTarget).map((t) => t.table).filter((n): n is string => Boolean(n))),
+      new Set(statements.map((stmt) => parseMutationTarget(stmt, SQL_LEXING[this.dialect])).map((t) => t.table).filter((n): n is string => Boolean(n))),
     );
     return {
       dryRunMode: "preview-only",
@@ -208,7 +208,7 @@ export class LibSqlAdapter implements DbAdapter {
 
   async applyMutation(conn: ConnectionSecret, sql: string): Promise<ApplyResult> {
     if (conn.readOnly) throw new Error(`Connection "${conn.name}" is locked as read-only.`);
-    const statements = splitStatements(sql);
+    const statements = splitStatements(sql, SQL_LEXING[this.dialect]);
     const results = await execHrana(conn, ["BEGIN", ...statements, "COMMIT"]);
     const affectedRows = results.slice(1, -1).reduce((sum, r) => sum + r.affectedRows, 0);
     return {

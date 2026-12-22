@@ -1,4 +1,4 @@
-import { SQL } from "bun";
+import { type ReservedSQL, SQL, type TransactionSQL } from "bun";
 import { computeTableRowDiffs } from "../diff-engine.ts";
 import { parseMySqlExplain, parsePostgresExplain } from "../explain-parser.ts";
 import {
@@ -15,7 +15,7 @@ import {
   type SchemaInfo,
   type TableInfo,
 } from "../model.ts";
-import { analyzeSql, parseMutationTarget, splitStatements } from "../sql-guard.ts";
+import { analyzeSql, parseMutationTarget, splitStatements, SQL_LEXING, type SqlAnalysis, type SqlGuardOptions } from "../sql-guard.ts";
 import type { ApplyResult, DbAdapter, DryRunResult, QueryOptions } from "./types.ts";
 
 const DEFAULT_MAX_ROWS = 200;
@@ -68,6 +68,8 @@ function createSqlClient(dialect: BunSqlDialect, conn: ConnectionSecret, tls: Co
     max: 4,
     idleTimeout: 30,
     connectionTimeout: 10,
+    // A pooler such as PgBouncer can hand each transaction another server connection, which wouldn't know a named one.
+    ...(dialect === "postgres" && { prepare: false }),
     ...(tls ? { tls } : {}),
   };
 
@@ -102,6 +104,35 @@ function affectedCountOf(result: unknown): number {
     if (typeof r.count === "number") return r.count;
   }
   return Array.isArray(result) ? result.length : 0;
+}
+
+const NOT_FOR_PREPARED_STATEMENTS = 1295;
+const NOT_SUPPORTED = 1235;
+
+const errnoOf = (error: unknown) => (error as { errno?: unknown } | null)?.errno;
+
+/** The server takes one statement in a prepared query, where unsafe() would run any after it, outside the read-only transaction too. */
+async function runOneStatement(connection: ReservedSQL | TransactionSQL, text: string): Promise<unknown> {
+  const asTemplate = Object.defineProperty([text], "raw", { value: [text] }) as unknown as TemplateStringsArray;
+  try {
+    return await connection(asTemplate);
+  } catch (error) {
+    // The server says so, as for SHOW WARNINGS, once it has read the whole text as one statement.
+    if (errnoOf(error) === NOT_FOR_PREPARED_STATEMENTS) return connection.unsafe(text);
+    throw error;
+  }
+}
+
+function assertOneRead(analysis: SqlAnalysis) {
+  if (!analysis.isReadOnly) throw new Error(analysis.reason ?? "Only read-only queries are allowed in db_query. Use db_propose for mutations.");
+  if (analysis.statements.length !== 1) throw new Error("db_query runs one read-only statement at a time.");
+}
+
+/** How a MySQL session ends its strings, which its sql_mode can change. */
+function mysqlLexingFor(sqlMode: string): SqlGuardOptions {
+  const modes = new Set(sqlMode.toUpperCase().split(","));
+  const escapes = !modes.has("NO_BACKSLASH_ESCAPES");
+  return { ...SQL_LEXING.mysql, backslashEscapes: escapes, doubleQuoteBackslashEscape: escapes && !modes.has("ANSI_QUOTES") };
 }
 
 /** Native Bun.SQL adapter supporting PostgreSQL (+ CockroachDB/Supabase/Neon), MySQL (+ TiDB/PlanetScale), and MariaDB. */
@@ -436,13 +467,8 @@ export class BunSqlAdapter implements DbAdapter {
   }
 
   async runReadOnlyQuery(conn: ConnectionSecret, sqlText: string, options: QueryOptions = {}): Promise<QueryResult> {
-    const analysis = analyzeSql(sqlText);
-    if (!analysis.isReadOnly) {
-      throw new Error(analysis.reason ?? "Only read-only queries are allowed in db_query. Use db_propose for mutations.");
-    }
-    if (analysis.statements.length !== 1) {
-      throw new Error("db_query runs one read-only statement at a time.");
-    }
+    const analysis = analyzeSql(sqlText, SQL_LEXING[this.dialect]);
+    assertOneRead(analysis);
 
     const maxRows = Math.min(1000, Math.max(1, options.maxRows ?? DEFAULT_MAX_ROWS));
     const timeoutMs = Math.min(60_000, Math.max(1000, options.timeoutMs ?? DEFAULT_TIMEOUT_MS));
@@ -451,25 +477,9 @@ export class BunSqlAdapter implements DbAdapter {
 
     let rawRows: Record<string, unknown>[];
     if (this.dialect === "postgres") {
-      rawRows = await sql.begin(async (tx) => {
-        await tx.unsafe(`SET TRANSACTION READ ONLY`);
-        await tx.unsafe(`SET LOCAL statement_timeout = '${timeoutMs}ms'`);
-        const res = await tx.unsafe(analysis.statements[0]!);
-        return toRowArray(res);
-      });
+      rawRows = await this.readOnPostgres(sql, analysis.statements[0]!, timeoutMs);
     } else {
-      const reserved = await sql.reserve();
-      try {
-        await reserved.unsafe("START TRANSACTION READ ONLY").catch(() => {});
-        const res = await reserved.unsafe(analysis.statements[0]!);
-        await reserved.unsafe("COMMIT").catch(() => {});
-        rawRows = toRowArray(res);
-      } catch (err) {
-        await reserved.unsafe("ROLLBACK").catch(() => {});
-        throw err;
-      } finally {
-        await reserved.release();
-      }
+      rawRows = await this.readOnMySql(sql, analysis.statements[0]!, (run) => run(analysis.statements[0]!));
     }
 
     const truncated = rawRows.length > maxRows;
@@ -492,43 +502,69 @@ export class BunSqlAdapter implements DbAdapter {
     };
   }
 
+  private readOnPostgres(sql: SQL, statement: string, timeoutMs: number): Promise<Record<string, unknown>[]> {
+    return sql.begin(async (tx) => {
+      await tx.unsafe(`SET TRANSACTION READ ONLY`);
+      // The guard reads strings by this rule, which a server can have turned off.
+      await tx.unsafe(`SET LOCAL standard_conforming_strings = on`);
+      await tx.unsafe(`SET LOCAL statement_timeout = '${timeoutMs}ms'`);
+      return toRowArray(await runOneStatement(tx, statement));
+    });
+  }
+
+  /** Runs what `read` asks for in a transaction that is rolled back, once `statement` is also a read by the session's own sql_mode. */
+  private async readOnMySql(sql: SQL, statement: string, read: (run: (text: string) => Promise<unknown>) => Promise<unknown>): Promise<Record<string, unknown>[]> {
+    const reserved = await sql.reserve();
+    try {
+      await this.beginReadOnMySql(reserved);
+      const [session] = toRowArray(await reserved.unsafe("SELECT @@SESSION.sql_mode AS sql_mode"));
+      assertOneRead(analyzeSql(statement, mysqlLexingFor(String(session?.sql_mode ?? ""))));
+      return toRowArray(await read((text) => runOneStatement(reserved, text)));
+    } finally {
+      await reserved.unsafe("ROLLBACK").catch(() => {});
+      await reserved.release();
+    }
+  }
+
+  /** TiDB has no read-only transaction and says it isn't supported; there the guard and the rollback have to do. */
+  private async beginReadOnMySql(connection: ReservedSQL) {
+    try {
+      await connection.unsafe("START TRANSACTION READ ONLY");
+    } catch (error) {
+      if (errnoOf(error) !== NOT_SUPPORTED) {
+        throw new Error(`The query didn't run: ${DIALECT_META[this.dialect].label} refused a read-only transaction.`, { cause: error });
+      }
+      await connection.unsafe("START TRANSACTION");
+    }
+  }
+
   async explainQuery(conn: ConnectionSecret, sqlText: string, options: { analyze?: boolean } = {}): Promise<ExplainPlan> {
-    const analysis = analyzeSql(sqlText);
+    const analysis = analyzeSql(sqlText, SQL_LEXING[this.dialect]);
     if (!analysis.isReadOnly || analysis.statements.length !== 1) {
       throw new Error("EXPLAIN requires a single read-only query.");
     }
     const targetSql = analysis.statements[0]!.replace(/^EXPLAIN(?:\s*\([^)]*\))?\s+/i, "");
-    const sql = await this.clientFor(conn);
     const analyze = options.analyze === true;
+    if (analyze) assertOneRead(analyzeSql(targetSql, SQL_LEXING[this.dialect]));
+    const sql = await this.clientFor(conn);
 
     if (this.dialect === "postgres") {
-      const rows = await sql.begin(async (tx) => {
-        await tx.unsafe("SET TRANSACTION READ ONLY");
-        await tx.unsafe(`SET LOCAL statement_timeout = '15000ms'`);
-        const prefix = analyze ? "EXPLAIN (ANALYZE, FORMAT JSON)" : "EXPLAIN (FORMAT JSON)";
-        return toRowArray(await tx.unsafe(`${prefix} ${targetSql}`));
-      });
+      const rows = await this.readOnPostgres(sql, `EXPLAIN (${analyze ? "ANALYZE, " : ""}FORMAT JSON) ${targetSql}`, 15_000);
       const planJson = rows[0]?.["QUERY PLAN"] ?? rows[0]?.["query plan"] ?? rows;
       return parsePostgresExplain(planJson, analyze);
     }
 
     // MySQL / MariaDB
-    const rows = await sql.begin(async (tx) => {
-      try {
-        return toRowArray(await tx.unsafe(`EXPLAIN FORMAT=JSON ${targetSql}`));
-      } catch {
-        return toRowArray(await tx.unsafe(`EXPLAIN ${targetSql}`));
-      }
-    });
+    const rows = await this.readOnMySql(sql, analysis.statements[0]!, (run) => run(`EXPLAIN FORMAT=JSON ${targetSql}`).catch(() => run(`EXPLAIN ${targetSql}`)));
     return parseMySqlExplain(this.dialect, rows, false);
   }
 
   async dryRunMutation(conn: ConnectionSecret, sqlText: string, options: { maxDiffRows?: number } = {}): Promise<DryRunResult> {
-    const analysis = analyzeSql(sqlText);
+    const analysis = analyzeSql(sqlText, SQL_LEXING[this.dialect]);
     if (analysis.statements.length === 0) throw new Error("Proposal SQL is empty.");
 
     const maxDiffRows = options.maxDiffRows ?? 100;
-    const parsedTargets = analysis.statements.map(parseMutationTarget);
+    const parsedTargets = analysis.statements.map((stmt) => parseMutationTarget(stmt, SQL_LEXING[this.dialect]));
     const tableRefs = new Map<string, { schema?: string; table: string }>();
     for (const t of parsedTargets) {
       if (t.table) {
@@ -654,7 +690,7 @@ export class BunSqlAdapter implements DbAdapter {
 
   async applyMutation(conn: ConnectionSecret, sqlText: string): Promise<ApplyResult> {
     if (conn.readOnly) throw new Error(`Connection "${conn.name}" is locked as read-only.`);
-    const analysis = analyzeSql(sqlText);
+    const analysis = analyzeSql(sqlText, SQL_LEXING[this.dialect]);
     if (analysis.statements.length === 0) throw new Error("Mutation SQL is empty.");
 
     const sql = await this.clientFor(conn);

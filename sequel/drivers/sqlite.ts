@@ -18,7 +18,7 @@ import {
   type SchemaInfo,
   type TableInfo,
 } from "../model.ts";
-import { analyzeSql, parseMutationTarget, splitStatements } from "../sql-guard.ts";
+import { analyzeSql, parseMutationTarget, splitStatements, SQL_LEXING } from "../sql-guard.ts";
 import type { ApplyResult, DbAdapter, DryRunResult, QueryOptions } from "./types.ts";
 
 const DEFAULT_MAX_ROWS = 200;
@@ -163,7 +163,7 @@ export class SqliteAdapter implements DbAdapter {
   }
 
   async runReadOnlyQuery(conn: ConnectionSecret, sql: string, options: QueryOptions = {}): Promise<QueryResult> {
-    const analysis = analyzeSql(sql);
+    const analysis = analyzeSql(sql, SQL_LEXING[this.dialect]);
     if (!analysis.isReadOnly) {
       throw new Error(analysis.reason ?? "Only read-only queries are allowed in db_query. Use db_propose for mutations.");
     }
@@ -201,7 +201,7 @@ export class SqliteAdapter implements DbAdapter {
   }
 
   async explainQuery(conn: ConnectionSecret, sql: string): Promise<ExplainPlan> {
-    const analysis = analyzeSql(sql);
+    const analysis = analyzeSql(sql, SQL_LEXING[this.dialect]);
     if (!analysis.isReadOnly || analysis.statements.length !== 1) {
       throw new Error("EXPLAIN requires a single read-only query.");
     }
@@ -218,7 +218,7 @@ export class SqliteAdapter implements DbAdapter {
 
   async dryRunMutation(conn: ConnectionSecret, sql: string, options: { maxDiffRows?: number } = {}): Promise<DryRunResult> {
     const filePath = resolveSqlitePath(conn);
-    const statements = splitStatements(sql);
+    const statements = splitStatements(sql, SQL_LEXING[this.dialect]);
     if (statements.length === 0) throw new Error("Proposal SQL is empty.");
     if (filePath === ":memory:") throw new Error("Cannot dry-run mutations on an in-memory SQLite database.");
 
@@ -233,7 +233,7 @@ export class SqliteAdapter implements DbAdapter {
 
       const db = new Database(tempDbPath);
       try {
-        const parsedTargets = statements.map(parseMutationTarget);
+        const parsedTargets = statements.map((stmt) => parseMutationTarget(stmt, SQL_LEXING[this.dialect]));
         const targetNames = new Set<string>();
         const existingTables = new Set(
           db
@@ -330,7 +330,7 @@ export class SqliteAdapter implements DbAdapter {
   async applyMutation(conn: ConnectionSecret, sql: string): Promise<ApplyResult> {
     if (conn.readOnly) throw new Error(`Connection "${conn.name}" is locked as read-only.`);
     const filePath = resolveSqlitePath(conn);
-    const statements = splitStatements(sql);
+    const statements = splitStatements(sql, SQL_LEXING[this.dialect]);
     if (statements.length === 0) throw new Error("Mutation SQL is empty.");
 
     const db = openSqlite(filePath, false);

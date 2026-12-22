@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { parseImpalaExplain } from "../explain-parser.ts";
 import type { ConnectionSecret, ExplainPlan, QueryResult, SchemaInfo } from "../model.ts";
-import { analyzeSql } from "../sql-guard.ts";
+import { analyzeSql, SQL_LEXING } from "../sql-guard.ts";
 import {
   impalaWorkerKey,
   prepareImpalaExplainSql,
@@ -334,7 +334,7 @@ export class ImpalaAdapter implements DbAdapter {
   }
 
   async runReadOnlyQuery(conn: ConnectionSecret, sql: string, options: QueryOptions = {}): Promise<QueryResult> {
-    const analysis = analyzeSql(sql, { doubleQuoteBackslashEscape: true });
+    const analysis = analyzeSql(sql, SQL_LEXING.impala);
     if (!analysis.isReadOnly) {
       throw new Error(analysis.reason ?? "Only read-only queries are allowed in db_query.");
     }

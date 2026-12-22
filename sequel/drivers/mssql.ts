@@ -15,7 +15,7 @@ import {
   type SchemaInfo,
   type TableInfo,
 } from "../model.ts";
-import { analyzeSql, parseMutationTarget, splitStatements } from "../sql-guard.ts";
+import { analyzeSql, parseMutationTarget, splitStatements, SQL_LEXING } from "../sql-guard.ts";
 import type { ApplyResult, DbAdapter, DryRunResult, QueryOptions } from "./types.ts";
 
 const DEFAULT_MAX_ROWS = 200;
@@ -340,13 +340,25 @@ export class MssqlAdapter implements DbAdapter {
   }
 
   async runReadOnlyQuery(conn: ConnectionSecret, sql: string, options: QueryOptions = {}): Promise<QueryResult> {
-    const analysis = analyzeSql(sql);
+    const analysis = analyzeSql(sql, SQL_LEXING[this.dialect]);
     if (!analysis.isReadOnly) throw new Error(analysis.reason ?? "Only read-only queries are allowed in db_query.");
     if (analysis.statements.length !== 1) throw new Error("db_query runs one read-only statement at a time.");
 
     const maxRows = Math.min(1000, Math.max(1, options.maxRows ?? DEFAULT_MAX_ROWS));
     const start = performance.now();
-    const res = await this.withConnection(conn, (exec) => exec(analysis.statements[0]!), options.timeoutMs);
+    const res = await this.withConnection(
+      conn,
+      async (exec) => {
+        // SQL Server has no read-only transaction, so whatever got past the guard is rolled back.
+        await exec("BEGIN TRANSACTION");
+        try {
+          return await exec(analysis.statements[0]!);
+        } finally {
+          await exec("ROLLBACK TRANSACTION").catch(() => {});
+        }
+      },
+      options.timeoutMs,
+    );
     const truncated = res.rows.length > maxRows;
     const rows = truncated ? res.rows.slice(0, maxRows) : res.rows;
     return {
@@ -360,7 +372,7 @@ export class MssqlAdapter implements DbAdapter {
   }
 
   async explainQuery(conn: ConnectionSecret, sql: string): Promise<ExplainPlan> {
-    const analysis = analyzeSql(sql);
+    const analysis = analyzeSql(sql, SQL_LEXING[this.dialect]);
     if (!analysis.isReadOnly || analysis.statements.length !== 1) throw new Error("EXPLAIN requires a single read-only query.");
     const lines = await this.withConnection(conn, async (exec) => {
       await exec("SET SHOWPLAN_TEXT ON");
@@ -375,14 +387,14 @@ export class MssqlAdapter implements DbAdapter {
   }
 
   async dryRunMutation(conn: ConnectionSecret, sql: string, options: { maxDiffRows?: number } = {}): Promise<DryRunResult> {
-    const statements = splitStatements(sql);
+    const statements = splitStatements(sql, SQL_LEXING[this.dialect]);
     if (statements.length === 0) throw new Error("Proposal SQL is empty.");
     const maxDiffRows = options.maxDiffRows ?? 100;
     const q = DIALECT_META.mssql.quoteId;
 
     const tableRefs = new Map<string, { schema?: string; table: string }>();
     for (const stmt of statements) {
-      const t = parseMutationTarget(stmt);
+      const t = parseMutationTarget(stmt, SQL_LEXING[this.dialect]);
       if (t.table) {
         const key = t.schema ? `${t.schema}.${t.table}` : t.table;
         tableRefs.set(key.toLowerCase(), { schema: t.schema, table: t.table });
@@ -450,7 +462,7 @@ export class MssqlAdapter implements DbAdapter {
 
   async applyMutation(conn: ConnectionSecret, sql: string): Promise<ApplyResult> {
     if (conn.readOnly) throw new Error(`Connection "${conn.name}" is locked as read-only.`);
-    const statements = splitStatements(sql);
+    const statements = splitStatements(sql, SQL_LEXING[this.dialect]);
     const total = await this.withConnection(conn, async (exec) => {
       await exec("BEGIN TRANSACTION");
       try {

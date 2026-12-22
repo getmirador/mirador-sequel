@@ -2,6 +2,7 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { ConnectionSecret } from "../model.ts";
+import { SQL_LEXING } from "../sql-guard.ts";
 
 export type ImpalaAuthMode = "kerberos" | "plain" | "none";
 
@@ -226,7 +227,7 @@ export function validateKrb5ConfigFile(krb5Path: string): void {
  * and prepends `EXPLAIN ` only when the caller passed a bare read-only query.
  */
 export function prepareImpalaExplainSql(sql: string, analyze: typeof import("../sql-guard.ts").analyzeSql): string {
-  const analysis = analyze(sql, { doubleQuoteBackslashEscape: true });
+  const analysis = analyze(sql, SQL_LEXING.impala);
   if (!analysis.isReadOnly || analysis.statements.length !== 1) {
     throw new Error("EXPLAIN requires a single read-only query.");
   }
@@ -252,7 +253,7 @@ export function prepareImpalaExplainSql(sql: string, analyze: typeof import("../
     }
   }
   const afterExplain = stmt.slice(i).replace(/^EXPLAIN\b/i, "").trim();
-  const inner = analyze(afterExplain, { doubleQuoteBackslashEscape: true });
+  const inner = analyze(afterExplain, SQL_LEXING.impala);
   if (!inner.isReadOnly || inner.statements.length !== 1) {
     throw new Error("EXPLAIN requires a single read-only query.");
   }

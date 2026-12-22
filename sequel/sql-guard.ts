@@ -1,8 +1,10 @@
 /**
  * Lexer-aware SQL statement splitter and read-only / mutation classifier.
  * Handles single/double/backtick/bracket quotes, Postgres $$dollar$$ quotes,
- * line comments (-- / #), and nested block comments (/* ... *\/).
+ * line comments (-- / #), and nested block comments (/* ... *\/), as each database reads them.
  */
+
+import type { DbDialect } from "./model.ts";
 
 export interface SqlAnalysis {
   statements: string[];
@@ -63,200 +65,257 @@ const WRITE_KEYWORDS = new Set([
   "KILL",
 ]);
 
+/** SQLite's pragmas that only read when given a value in parentheses, which for others is an assignment. */
+const PRAGMAS_ABOUT_A_NAME = new Set([
+  "TABLE_INFO",
+  "TABLE_XINFO",
+  "TABLE_LIST",
+  "INDEX_LIST",
+  "INDEX_INFO",
+  "INDEX_XINFO",
+  "FOREIGN_KEY_LIST",
+  "FOREIGN_KEY_CHECK",
+  "INTEGRITY_CHECK",
+  "QUICK_CHECK",
+  "STORAGE_INFO",
+  "SHOW",
+]);
+const PRAGMAS_THAT_WRITE = new Set(["INCREMENTAL_VACUUM", "OPTIMIZE", "WAL_CHECKPOINT"]);
+
+/** Reserved words that start a statement of their own in T-SQL, which needs no semicolon before them. */
+const TSQL_STATEMENT_STARTS = new Set([
+  "INSERT",
+  "UPDATE",
+  "DELETE",
+  "MERGE",
+  "CREATE",
+  "ALTER",
+  "DROP",
+  "TRUNCATE",
+  "EXEC",
+  "EXECUTE",
+  "GRANT",
+  "REVOKE",
+  "DENY",
+  "SET",
+  "DECLARE",
+  "BEGIN",
+  "COMMIT",
+  "ROLLBACK",
+  "SAVE",
+  "BACKUP",
+  "RESTORE",
+  "KILL",
+  "SHUTDOWN",
+  "RECONFIGURE",
+  "DBCC",
+  "USE",
+  "IF",
+  "WHILE",
+  "WAITFOR",
+  "WRITETEXT",
+  "UPDATETEXT",
+  "CHECKPOINT",
+  "REVERT",
+]);
+const TSQL_STATEMENT_STARTS_OF_TWO_WORDS = new Set(["DISABLE TRIGGER", "ENABLE TRIGGER", "END CONVERSATION", "MOVE CONVERSATION", "SEND ON"]);
+const TSQL_JOIN_HINTS = new Set(["MERGE JOIN", "MERGE UNION"]);
+/** Query hints and a read of a file, which share a word with something that writes. */
+const TSQL_READS_NAMED_LIKE_WRITES = /\bUSE\s+HINT\s*\(|\bUSE\s+PLAN\s+N?\s*''|\bOPENROWSET\s*\(\s*BULK\b/gi;
+const TSQL_RUNS_ELSEWHERE = new Set(["OPENQUERY", "OPENROWSET", "OPENDATASOURCE"]);
+
 const DDL_KEYWORDS = new Set(["CREATE", "ALTER", "DROP", "TRUNCATE", "RENAME"]);
 
 export interface SqlGuardOptions {
+  /** Treat `\\` as an escape inside `'...'`; on by default. */
+  backslashEscapes?: boolean;
+  /** Treat `\\` as an escape inside `E'...'`, where plain strings have none (PostgreSQL, DuckDB). */
+  escapeStringPrefix?: boolean;
   /** Treat `\"` as an escaped double quote inside `"..."` strings (Apache Impala / MySQL ANSI_QUOTES=off). */
   doubleQuoteBackslashEscape?: boolean;
-  /** Lex `[name]` as a quoted identifier (SQL Server). Off by default so array/map subscripts like `mp["]--"]` stay parsed as expressions. */
+  /** Lex `` `name` `` as a quoted identifier; on by default. */
+  backtickIdentifiers?: boolean;
+  /** Treat `\\` as an escape inside `` `name` `` (ClickHouse). */
+  backtickBackslashEscape?: boolean;
+  /** Lex `[name]` as a quoted identifier (SQL Server, SQLite). Off by default so array/map subscripts like `mp["]--"]` stay parsed as expressions. */
   bracketIdentifiers?: boolean;
   /** Lex PostgreSQL `$tag$...$tag$` dollar-quoted strings (defaults to true unless `doubleQuoteBackslashEscape` is set). */
   dollarQuotes?: boolean;
+  /** A block comment inside a block comment needs an end of its own. */
+  nestedComments?: boolean;
+  /** `#` starts a line comment. */
+  hashComments?: boolean;
+  /** `--` starts a comment only before whitespace, so `1 --1` is arithmetic (MySQL). */
+  dashCommentNeedsSpace?: boolean;
+  /** The server runs what is in a block comment that starts with `!` (MySQL, MariaDB). */
+  executableComments?: boolean;
+  /** Statements need no semicolon between them (SQL Server). */
+  semicolonsOptional?: boolean;
+}
+
+const MYSQL_LEXING: SqlGuardOptions = {
+  doubleQuoteBackslashEscape: true,
+  dollarQuotes: false,
+  hashComments: true,
+  dashCommentNeedsSpace: true,
+  executableComments: true,
+};
+const POSTGRES_LEXING: SqlGuardOptions = { backslashEscapes: false, escapeStringPrefix: true, backtickIdentifiers: false, dollarQuotes: true, nestedComments: true };
+const SQLITE_LEXING: SqlGuardOptions = { backslashEscapes: false, bracketIdentifiers: true, dollarQuotes: false };
+
+/** Where each database ends a string, a comment and a statement: a guard that reads them differently can miss a write. */
+export const SQL_LEXING: Record<DbDialect, SqlGuardOptions> = {
+  postgres: POSTGRES_LEXING,
+  duckdb: POSTGRES_LEXING,
+  mysql: MYSQL_LEXING,
+  mariadb: MYSQL_LEXING,
+  sqlite: SQLITE_LEXING,
+  libsql: SQLITE_LEXING,
+  clickhouse: { doubleQuoteBackslashEscape: true, backtickBackslashEscape: true, dollarQuotes: true, hashComments: true, nestedComments: true },
+  impala: { doubleQuoteBackslashEscape: true },
+  mssql: { backslashEscapes: false, backtickIdentifiers: false, bracketIdentifiers: true, dollarQuotes: false, nestedComments: true, semicolonsOptional: true },
+};
+
+interface SqlPiece {
+  /** `unclear` is a comment the server may run, or a comment or quote that has no end here or may end elsewhere on the server. */
+  kind: "code" | "comment" | "string" | "identifier" | "unclear";
+  start: number;
+  end: number;
+}
+
+const IDENTIFIER_CHAR = /[A-Za-z0-9_$\u0080-\uFFFF]/;
+/** Whitespace and line comments up to the next string. */
+const NEXT_STRING = /(?:\s|--[^\r\n]*[\r\n])*'/y;
+/** MySQL's own idea of what may follow `--` in a comment: a space or a control character, or nothing. */
+const SPACE_TO_MYSQL = /^[\x00-\x20\x7f]?$/;
+const DOLLAR_TAG = /\$(?:[A-Za-z_\u0080-\uFFFF][A-Za-z0-9_\u0080-\uFFFF]*)?\$/y;
+
+function endOfQuoted(sql: string, from: number, quote: string, backslashEscapes: boolean): number | null {
+  let i = from;
+  while (i < sql.length) {
+    if (backslashEscapes && sql[i] === "\\") i += 2;
+    else if (sql[i] !== quote) i++;
+    else if (sql[i + 1] === quote) i += 2;
+    else return i + 1;
+  }
+  return null;
+}
+
+function endOfBlockComment(sql: string, start: number, nested: boolean): number | null {
+  let depth = 1;
+  let i = start + 2;
+  while (i < sql.length) {
+    if (sql.startsWith("*/", i)) {
+      i += 2;
+      if (--depth === 0) return i;
+    } else if (nested && sql.startsWith("/*", i)) {
+      depth++;
+      i += 2;
+    } else i++;
+  }
+  return null;
+}
+
+/** The piece up to its end, or, with no end, to the end of the SQL: the server may have found one. */
+function pieceUpTo(sql: string, kind: SqlPiece["kind"], start: number, end: number | null): SqlPiece {
+  return end === null ? { kind: "unclear", start, end: sql.length } : { kind, start, end };
+}
+
+/** Servers disagree on whether a carriage return alone ends a line comment, so one in it makes the comment unclear. */
+function lineCommentAt(sql: string, start: number): SqlPiece {
+  const newline = sql.indexOf("\n", start);
+  const end = newline === -1 ? sql.length : newline;
+  return { kind: /\r(?!$)/.test(sql.slice(start, end)) ? "unclear" : "comment", start, end };
+}
+
+function isEscapeString(sql: string, quoteAt: number): boolean {
+  return /e/i.test(sql[quoteAt - 1] ?? "") && !IDENTIFIER_CHAR.test(sql[quoteAt - 2] ?? "");
+}
+
+/** PostgreSQL reads a string on the next line as more of the one before it, with the escapes of the first. */
+function goesOnInNextLine(sql: string, end: number): boolean {
+  NEXT_STRING.lastIndex = end;
+  return /[\r\n]/.test(NEXT_STRING.exec(sql)?.[0] ?? "");
+}
+
+function singleQuotedAt(sql: string, start: number, options: SqlGuardOptions): SqlPiece {
+  const isEscaped = Boolean(options.escapeStringPrefix && isEscapeString(sql, start));
+  const string = pieceUpTo(sql, "string", start, endOfQuoted(sql, start + 1, "'", (options.backslashEscapes ?? true) || isEscaped));
+  return isEscaped && goesOnInNextLine(sql, string.end) ? { ...string, kind: "unclear" } : string;
+}
+
+function dollarQuotedAt(sql: string, start: number): SqlPiece | null {
+  if (IDENTIFIER_CHAR.test(sql[start - 1] ?? "")) return null;
+  DOLLAR_TAG.lastIndex = start;
+  const tag = DOLLAR_TAG.exec(sql)?.[0];
+  if (!tag) return null;
+  const close = sql.indexOf(tag, start + tag.length);
+  return pieceUpTo(sql, "string", start, close === -1 ? null : close + tag.length);
+}
+
+/** The comment, string or quoted identifier that starts here, or null for plain SQL. */
+function quotedPieceAt(sql: string, start: number, options: SqlGuardOptions): SqlPiece | null {
+  switch (sql[start]) {
+    case "-":
+      if (sql[start + 1] !== "-" || (options.dashCommentNeedsSpace && !SPACE_TO_MYSQL.test(sql[start + 2] ?? ""))) return null;
+      return lineCommentAt(sql, start);
+    case "#":
+      return options.hashComments ? lineCommentAt(sql, start) : null;
+    case "/": {
+      if (sql[start + 1] !== "*") return null;
+      const runs = options.executableComments && /^M?!/.test(sql.slice(start + 2, start + 4));
+      return pieceUpTo(sql, runs ? "unclear" : "comment", start, endOfBlockComment(sql, start, options.nestedComments ?? false));
+    }
+    case "'":
+      return singleQuotedAt(sql, start, options);
+    case '"':
+      return pieceUpTo(sql, "identifier", start, endOfQuoted(sql, start + 1, '"', options.doubleQuoteBackslashEscape ?? false));
+    case "`":
+      return (options.backtickIdentifiers ?? true) ? pieceUpTo(sql, "identifier", start, endOfQuoted(sql, start + 1, "`", options.backtickBackslashEscape ?? false)) : null;
+    case "[":
+      return options.bracketIdentifiers ? pieceUpTo(sql, "identifier", start, endOfQuoted(sql, start + 1, "]", false)) : null;
+    case "$":
+      return (options.dollarQuotes ?? !options.doubleQuoteBackslashEscape) ? dollarQuotedAt(sql, start) : null;
+    default:
+      return null;
+  }
+}
+
+function piecesOf(sql: string, options: SqlGuardOptions): SqlPiece[] {
+  const pieces: SqlPiece[] = [];
+  let codeStart = 0;
+  let i = 0;
+  while (i < sql.length) {
+    const quoted = quotedPieceAt(sql, i, options);
+    if (!quoted) {
+      i++;
+      continue;
+    }
+    if (quoted.start > codeStart) pieces.push({ kind: "code", start: codeStart, end: quoted.start });
+    pieces.push(quoted);
+    i = codeStart = quoted.end;
+  }
+  if (codeStart < sql.length) pieces.push({ kind: "code", start: codeStart, end: sql.length });
+  return pieces;
 }
 
 /** Splits a SQL script into individual statements ignoring semicolons inside quotes/comments. */
 export function splitStatements(sql: string, options: SqlGuardOptions = {}): string[] {
-  const out: string[] = [];
-  const allowDollarQuotes = options.dollarQuotes ?? !options.doubleQuoteBackslashEscape;
-  let start = 0;
-  let i = 0;
-  const n = sql.length;
-
-  while (i < n) {
-    const ch = sql[i]!;
-    const next = sql[i + 1];
-
-    // Line comment -- (terminated by \n or bare \r)
-    if (ch === "-" && next === "-") {
-      i += 2;
-      while (i < n && sql[i] !== "\n" && sql[i] !== "\r") i++;
-      continue;
-    }
-    // Block comment /* ... */
-    if (ch === "/" && next === "*") {
-      i += 2;
-      while (i < n - 1 && !(sql[i] === "*" && sql[i + 1] === "/")) i++;
-      i += 2;
-      continue;
-    }
-    // Single, double, or backtick quoted strings/identifiers
-    if (ch === "'" || ch === '"' || ch === "`") {
-      const quote = ch;
-      const allowBackslash = quote === "'" || (quote === '"' && Boolean(options.doubleQuoteBackslashEscape));
-      i++;
-      while (i < n) {
-        if (allowBackslash && sql[i] === "\\" && i + 1 < n) {
-          i += 2;
-          continue;
-        }
-        if (sql[i] === quote) {
-          if (sql[i + 1] === quote) {
-            i += 2;
-            continue;
-          }
-          i++;
-          break;
-        }
-        i++;
-      }
-      continue;
-    }
-    // Bracket-quoted identifier [name] (opt-in for SQL Server only)
-    if (ch === "[" && options.bracketIdentifiers) {
-      i++;
-      while (i < n) {
-        if (sql[i] === "]") {
-          if (sql[i + 1] === "]") {
-            i += 2;
-            continue;
-          }
-          i++;
-          break;
-        }
-        i++;
-      }
-      continue;
-    }
-    // Postgres dollar-quoted string $tag$...$tag$
-    if (ch === "$" && allowDollarQuotes) {
-      const match = /^\$[A-Za-z0-9_]*\$/.exec(sql.slice(i));
-      if (match) {
-        const tag = match[0];
-        const end = sql.indexOf(tag, i + tag.length);
-        i = end === -1 ? n : end + tag.length;
-        continue;
-      }
-    }
-    if (ch === ";") {
-      const stmt = sql.slice(start, i).trim();
-      if (stmt) out.push(stmt);
-      start = i + 1;
-    }
-    i++;
-  }
-
-  const tail = sql.slice(start).trim();
-  if (tail) out.push(tail);
-  return out;
+  const semicolons = piecesOf(sql, options)
+    .filter(({ kind }) => kind === "code")
+    .flatMap(({ start, end }) => [...sql.slice(start, end).matchAll(/;/g)].map(({ index }) => start + index));
+  return [...semicolons, sql.length].map((end, nth) => sql.slice(nth === 0 ? 0 : semicolons[nth - 1]! + 1, end).trim()).filter(Boolean);
 }
 
 function stripSql(sql: string, options: SqlGuardOptions & { maskQuotedIdentifiers: boolean }): string {
-  const allowDollarQuotes = options.dollarQuotes ?? !options.doubleQuoteBackslashEscape;
-  let out = "";
-  let i = 0;
-  const n = sql.length;
-
-  while (i < n) {
-    const ch = sql[i]!;
-    const next = sql[i + 1];
-
-    if (ch === "-" && next === "-") {
-      i += 2;
-      while (i < n && sql[i] !== "\n" && sql[i] !== "\r") i++;
-      out += " ";
-      continue;
-    }
-    if (ch === "/" && next === "*") {
-      i += 2;
-      while (i < n - 1 && !(sql[i] === "*" && sql[i + 1] === "/")) i++;
-      i += 2;
-      out += " ";
-      continue;
-    }
-    if (ch === "'") {
-      i++;
-      while (i < n) {
-        if (sql[i] === "\\" && i + 1 < n) {
-          i += 2;
-          continue;
-        }
-        if (sql[i] === "'") {
-          if (sql[i + 1] === "'") {
-            i += 2;
-            continue;
-          }
-          i++;
-          break;
-        }
-        i++;
-      }
-      out += " '' ";
-      continue;
-    }
-    if (ch === '"' || ch === "`") {
-      const quote = ch;
-      const allowBackslash = quote === '"' && Boolean(options.doubleQuoteBackslashEscape);
-      const tokenStart = i;
-      i++;
-      while (i < n) {
-        if (allowBackslash && sql[i] === "\\" && i + 1 < n) {
-          i += 2;
-          continue;
-        }
-        if (sql[i] === quote) {
-          if (sql[i + 1] === quote) {
-            i += 2;
-            continue;
-          }
-          i++;
-          break;
-        }
-        i++;
-      }
-      out += options.maskQuotedIdentifiers ? " __id__ " : sql.slice(tokenStart, i);
-      continue;
-    }
-    if (ch === "[" && options.bracketIdentifiers) {
-      const tokenStart = i;
-      i++;
-      while (i < n) {
-        if (sql[i] === "]") {
-          if (sql[i + 1] === "]") {
-            i += 2;
-            continue;
-          }
-          i++;
-          break;
-        }
-        i++;
-      }
-      out += options.maskQuotedIdentifiers ? " __id__ " : sql.slice(tokenStart, i);
-      continue;
-    }
-    if (ch === "$" && allowDollarQuotes) {
-      const match = /^\$[A-Za-z0-9_]*\$/.exec(sql.slice(i));
-      if (match) {
-        const tag = match[0];
-        const end = sql.indexOf(tag, i + tag.length);
-        i = end === -1 ? n : end + tag.length;
-        out += " '' ";
-        continue;
-      }
-    }
-    out += ch;
-    i++;
-  }
-  return out;
+  return piecesOf(sql, options)
+    .map(({ kind, start, end }) => {
+      if (kind === "string") return " '' ";
+      if (kind === "code") return sql.slice(start, end);
+      if (kind === "identifier") return options.maskQuotedIdentifiers ? " __id__ " : sql.slice(start, end);
+      return " ";
+    })
+    .join("");
 }
 
 /** Strips comments and string literals while keeping quoted identifiers intact (e.g. for target-table extraction). */
@@ -264,13 +323,53 @@ export function stripCommentsAndLiterals(sql: string, options: SqlGuardOptions =
   return stripSql(sql, { ...options, maskQuotedIdentifiers: false });
 }
 
+/** MySQL's and others' text and number functions that share their name with a statement. */
+const FUNCTIONS_NAMED_LIKE_WRITES = /\b(?:REPLACE|INSERT|TRUNCATE)\s*\(/gi;
+
 /** Extracts top-level keyword tokens from a statement, ignoring comments, string literals, and quoted identifiers. */
 function statementTokens(stmt: string, options: SqlGuardOptions = {}): string[] {
-  const cleaned = stripSql(stmt, { ...options, maskQuotedIdentifiers: true });
-  return cleaned
+  return wordsOf(stripSql(stmt, { ...options, maskQuotedIdentifiers: true }));
+}
+
+function wordsOf(stripped: string): string[] {
+  return stripped
+    .replace(FUNCTIONS_NAMED_LIKE_WRITES, "(")
     .split(/[^A-Za-z0-9_]+/)
     .filter(Boolean)
     .map((t) => t.toUpperCase());
+}
+
+/** What in a T-SQL query would write or run a statement of its own, or null for a plain read. */
+function tsqlSideEffect(stmt: string, options: SqlGuardOptions): { kind: string; reason: string } | null {
+  const tokens = wordsOf(stripSql(stmt, { ...options, maskQuotedIdentifiers: true }).replace(TSQL_READS_NAMED_LIKE_WRITES, "("));
+  for (const [nth, token] of tokens.entries()) {
+    const withNext = `${token} ${tokens[nth + 1]}`;
+    if ((TSQL_STATEMENT_STARTS.has(token) && !TSQL_JOIN_HINTS.has(withNext)) || TSQL_STATEMENT_STARTS_OF_TWO_WORDS.has(withNext)) {
+      return { kind: token, reason: `SQL Server runs "${token}" as a statement of its own, even with no semicolon before it.` };
+    }
+    if (TSQL_RUNS_ELSEWHERE.has(token)) {
+      return { kind: token, reason: `${token} runs SQL on another server, where it can write.` };
+    }
+  }
+  return null;
+}
+
+const PRAGMA_NAME = /^\s*PRAGMA\s*(?:(?:"[^"]*"|`[^`]*`|\[[^\]]*\]|\w+)\s*\.\s*)?("[^"]*"|`[^`]*`|\[[^\]]*\]|\w+)/i;
+
+/** The pragma's name in capitals, without its schema and quotes; null for one written in a way that isn't clear. */
+function pragmaName(stmt: string, options: SqlGuardOptions): string | null {
+  const name = PRAGMA_NAME.exec(stripSql(stmt, { ...options, maskQuotedIdentifiers: false }))?.[1];
+  return name?.replace(/^\W|\W$/g, "").toUpperCase() ?? null;
+}
+
+function classifyPragma(stmt: string, options: SqlGuardOptions): { kind: string; readOnly: boolean; isDdl: boolean; reason?: string } {
+  const stripped = stripSql(stmt, { ...options, maskQuotedIdentifiers: true });
+  const name = pragmaName(stmt, options);
+  const assigns = stripped.includes("=") || (stripped.includes("(") && !(name && PRAGMAS_ABOUT_A_NAME.has(name)));
+  if (assigns || name === null || PRAGMAS_THAT_WRITE.has(name)) {
+    return { kind: "PRAGMA_WRITE", readOnly: false, isDdl: false, reason: "This PRAGMA changes a setting or the database." };
+  }
+  return { kind: "PRAGMA", readOnly: true, isDdl: false };
 }
 
 /** Classifies a single SQL statement and verifies whether it is strictly read-only. */
@@ -279,14 +378,15 @@ function classifySingle(stmt: string, options: SqlGuardOptions = {}): { kind: st
   if (tokens.length === 0) return { kind: "EMPTY", readOnly: true, isDdl: false };
 
   const first = tokens[0]!;
-  if (first === "PRAGMA") {
-    // SQLite PRAGMA with `=` mutates settings (e.g. PRAGMA foreign_keys = OFF).
-    const stripped = stripSql(stmt, { ...options, maskQuotedIdentifiers: true });
-    if (stripped.includes("=")) {
-      return { kind: "PRAGMA_WRITE", readOnly: false, isDdl: false, reason: "PRAGMA assignments modify database state." };
-    }
-    return { kind: "PRAGMA", readOnly: true, isDdl: false };
+  if (options.semicolonsOptional && !TSQL_STATEMENT_STARTS.has(first)) {
+    const sideEffect = tsqlSideEffect(stmt, options);
+    if (sideEffect) return { ...sideEffect, readOnly: false, isDdl: DDL_KEYWORDS.has(sideEffect.kind) };
   }
+
+  // A T-SQL batch can call a stored procedure by its name alone, whatever word that is.
+  const leadsRead = options.semicolonsOptional ? first === "SELECT" : READ_ONLY_LEADING.has(first);
+
+  if (first === "PRAGMA" && leadsRead) return classifyPragma(stmt, options);
 
   if (first === "WITH") {
     // CTEs can wrap data-modifying statements (WITH x AS (...) DELETE/UPDATE/INSERT/UPSERT ...)
@@ -299,31 +399,26 @@ function classifySingle(stmt: string, options: SqlGuardOptions = {}): { kind: st
         reason: `CTE contains write keyword "${mutating}".`,
       };
     }
-    return { kind: "SELECT", readOnly: true, isDdl: false };
   }
 
-  if (first === "SELECT") {
-    // Guard against SELECT ... INTO (creates table in Postgres/MSSQL) or FOR UPDATE locking
-    if (/\bSELECT\b[\s\S]*\bINTO\b/i.test(stripSql(stmt, { ...options, maskQuotedIdentifiers: true }))) {
-      return { kind: "SELECT_INTO", readOnly: false, isDdl: true, reason: "SELECT INTO creates a table." };
-    }
-    return { kind: "SELECT", readOnly: true, isDdl: false };
+  const explains = leadsRead && ["EXPLAIN", "DESCRIBE", "DESC"].includes(first);
+  const runsIt = !explains || tokens.includes("ANALYZE") || tokens.includes("ANALYSE");
+  if ((first === "WITH" || leadsRead) && runsIt && tokens.includes("INTO")) {
+    return { kind: "SELECT_INTO", readOnly: false, isDdl: true, reason: "SELECT INTO creates a table or a file." };
+  }
+  if (first === "WITH") return { kind: "SELECT", readOnly: true, isDdl: false };
+
+  const explainedWrite = explains && runsIt && tokens.slice(1).find((t) => WRITE_KEYWORDS.has(t));
+  if (explainedWrite) {
+    return {
+      kind: "EXPLAIN_WRITE",
+      readOnly: false,
+      isDdl: DDL_KEYWORDS.has(explainedWrite),
+      reason: `EXPLAIN ANALYZE on a ${explainedWrite} statement executes the write.`,
+    };
   }
 
-  if (first === "EXPLAIN") {
-    const mutating = tokens.slice(1).find((t) => WRITE_KEYWORDS.has(t));
-    if (mutating && tokens.includes("ANALYZE")) {
-      return {
-        kind: "EXPLAIN_WRITE",
-        readOnly: false,
-        isDdl: DDL_KEYWORDS.has(mutating),
-        reason: `EXPLAIN ANALYZE on a ${mutating} statement executes the write.`,
-      };
-    }
-    return { kind: "EXPLAIN", readOnly: true, isDdl: false };
-  }
-
-  if (READ_ONLY_LEADING.has(first)) {
+  if (leadsRead) {
     return { kind: first, readOnly: true, isDdl: false };
   }
 
@@ -348,6 +443,12 @@ export function analyzeSql(sql: string, options: SqlGuardOptions = {}): SqlAnaly
   let hasWrites = false;
   let reason: string | undefined;
 
+  if (piecesOf(sql, options).some(({ kind }) => kind === "unclear")) {
+    isReadOnly = false;
+    hasWrites = true;
+    reason = "A comment or quote in this SQL has no end, or may end or run differently on the server: close every quote and leave the comments out.";
+  }
+
   for (const stmt of statements) {
     const info = classifySingle(stmt, options);
     kinds.push(info.kind);
@@ -363,8 +464,8 @@ export function analyzeSql(sql: string, options: SqlGuardOptions = {}): SqlAnaly
 }
 
 /** Extracts target table and optional WHERE clause from a DML statement for dry-run row diffing. */
-export function parseMutationTarget(stmt: string): ParsedMutationTarget {
-  const cleaned = stripCommentsAndLiterals(stmt).trim();
+export function parseMutationTarget(stmt: string, options: SqlGuardOptions): ParsedMutationTarget {
+  const cleaned = stripCommentsAndLiterals(stmt, options).trim();
   const identPart = `(?:(?:"([^"]+)"|\`([^\`]+)\`|\\[([^\\]]+)\\]|([A-Za-z_][A-Za-z0-9_$]*))(?:\\s*\\.\\s*(?:"([^"]+)"|\`([^\`]+)\`|\\[([^\\]]+)\\]|([A-Za-z_][A-Za-z0-9_$]*)))?)`;
 
   const extractRef = (m: RegExpExecArray, offset = 1): { schema?: string; table?: string } => {
@@ -381,12 +482,12 @@ export function parseMutationTarget(stmt: string): ParsedMutationTarget {
 
   const updateMatch = new RegExp(`^UPDATE\\s+(?:OR\\s+\\w+\\s+|IGNORE\\s+|ONLY\\s+)?${identPart}`, "i").exec(cleaned);
   if (updateMatch) {
-    return { kind: "UPDATE", ...extractRef(updateMatch), whereClause: extractWhereClause(stmt) };
+    return { kind: "UPDATE", ...extractRef(updateMatch), whereClause: extractWhereClause(stmt, options) };
   }
 
   const deleteMatch = new RegExp(`^DELETE\\s+FROM\\s+(?:ONLY\\s+)?${identPart}`, "i").exec(cleaned);
   if (deleteMatch) {
-    return { kind: "DELETE", ...extractRef(deleteMatch), whereClause: extractWhereClause(stmt) };
+    return { kind: "DELETE", ...extractRef(deleteMatch), whereClause: extractWhereClause(stmt, options) };
   }
 
   const ddlMatch = new RegExp(`^(?:CREATE|ALTER|DROP|TRUNCATE)\\s+(?:TABLE|VIEW|INDEX|SCHEMA|DATABASE)?\\s*(?:IF\\s+(?:NOT\\s+)?EXISTS\\s+)?${identPart}`, "i").exec(
@@ -399,9 +500,9 @@ export function parseMutationTarget(stmt: string): ParsedMutationTarget {
   return { kind: "OTHER" };
 }
 
-function extractWhereClause(rawStmt: string): string | undefined {
+function extractWhereClause(rawStmt: string, options: SqlGuardOptions): string | undefined {
   // Find top-level WHERE outside parentheses and quotes, up to RETURNING / ORDER BY / LIMIT / ;
-  const upper = stripCommentsAndLiterals(rawStmt).toUpperCase();
+  const upper = stripCommentsAndLiterals(rawStmt, options).toUpperCase();
   const idx = upper.search(/\bWHERE\b/);
   if (idx === -1) return undefined;
   // Locate the same WHERE in rawStmt cleanly via regex on raw statement stripped only of leading comments

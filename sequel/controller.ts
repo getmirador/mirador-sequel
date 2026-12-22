@@ -30,7 +30,7 @@ import {
   type TlsMode,
 } from "./model.ts";
 import { describeError } from "./connection-errors.ts";
-import { analyzeSql } from "./sql-guard.ts";
+import { analyzeSql, SQL_LEXING } from "./sql-guard.ts";
 import { isMiradorStateFile } from "./state-lock.ts";
 import { applyWorkspaceImport, buildWorkspaceExport, planWorkspaceImport, type WorkspaceTransferSnapshot } from "./transfer.ts";
 
@@ -804,7 +804,7 @@ export class SequelController {
       throw new Error(`Connection "${conn.name}" is locked as read-only. Unlock it in the Sequel tab if you intend to propose mutations.`);
     }
     const sql = options.sql.trim();
-    const analysis = analyzeSql(sql);
+    const analysis = analyzeSql(sql, SQL_LEXING[conn.dialect]);
     if (analysis.statements.length === 0) throw new Error("Proposal SQL is empty.");
     if (analysis.isReadOnly) {
       throw new Error("This SQL appears to be read-only. Use db_query instead of db_propose.");

@@ -8,7 +8,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { isIP } from "node:net";
 import type { ColumnInfo, QueryResult, SchemaInfo, TableInfo } from "../model.ts";
-import { analyzeSql } from "../sql-guard.ts";
+import { analyzeSql, SQL_LEXING } from "../sql-guard.ts";
 import {
   createSaslChunkUnwrapper,
   decodeHiveResult,
@@ -688,7 +688,7 @@ async function handleSchema(database?: string, timeoutMs = 60_000): Promise<Sche
 
 async function handleQuery(sql: string, maxRows = 200, timeoutMs = 60_000): Promise<QueryResult> {
   // Defense in depth: re-check read-only guard inside the worker process itself.
-  const analysis = analyzeSql(sql, { doubleQuoteBackslashEscape: true });
+  const analysis = analyzeSql(sql, SQL_LEXING.impala);
   if (!analysis.isReadOnly || analysis.statements.length !== 1) {
     throw new Error(analysis.reason ?? "Only a single read-only query is allowed on Impala.");
   }

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MssqlAdapter } from "../sequel/drivers/mssql.ts";
 import type { ConnectionSecret, ExplainNode } from "../sequel/model.ts";
+import { SQL_LEXING } from "../sequel/sql-guard.ts";
 import { runDocker, waitUntilReady } from "./docker.ts";
 
 const RUN_MSSQL = process.env.SEQUEL_DOCKER_TESTS === "1" || process.env.SEQUEL_DOCKER_MSSQL === "1";
@@ -84,6 +85,30 @@ describe.skipIf(!RUN_MSSQL)("Sequel live Docker SQL Server that forces encryptio
         const { rows } = await adapter.runReadOnlyQuery(conn, SESSION_ENCRYPTION_SQL);
         expect(rows[0]?.encrypt_option).toBe("TRUE");
       }
+    },
+    30_000,
+  );
+
+  test(
+    "SQL Server: db_query changes nothing, whether the guard refuses the write or only the rollback undoes it",
+    async () => {
+      const bareSql = "SELECT 1 AS n DELETE FROM kept";
+      await adapter.applyMutation(urlConn, "CREATE TABLE kept (id INT PRIMARY KEY); INSERT INTO kept VALUES (1), (2)");
+      const rowsKept = async () => (await adapter.runReadOnlyQuery(urlConn, "SELECT id FROM kept")).rowCount;
+
+      for (const sql of [bareSql, "SELECT 1 AS [it's] DELETE FROM kept --'", "SELECT 1 EXEC('DELETE FROM kept')"]) {
+        await expect(adapter.runReadOnlyQuery(urlConn, sql)).rejects.toThrow(/statement of its own/);
+      }
+      expect(await rowsKept()).toBe(2);
+
+      const { semicolonsOptional } = SQL_LEXING.mssql;
+      SQL_LEXING.mssql.semicolonsOptional = false;
+      try {
+        await adapter.runReadOnlyQuery(urlConn, bareSql);
+      } finally {
+        SQL_LEXING.mssql.semicolonsOptional = semicolonsOptional;
+      }
+      expect(await rowsKept()).toBe(2);
     },
     30_000,
   );

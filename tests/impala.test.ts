@@ -27,7 +27,7 @@ import {
   type ConnectionSecret,
   type SchemaInfo,
 } from "../sequel/model.ts";
-import { analyzeSql, parseMutationTarget } from "../sequel/sql-guard.ts";
+import { analyzeSql, parseMutationTarget, SQL_LEXING } from "../sequel/sql-guard.ts";
 import { completionSchemaOf } from "../view/sql-completion.ts";
 import { memoryStorage } from "./fakes.ts";
 
@@ -190,7 +190,7 @@ describe("Impala URL resolution and dialect metadata", () => {
     expect(analyzeSql("WITH x AS (SELECT `update` FROM t) SELECT * FROM x", opts).isReadOnly).toBe(true);
 
     // Quoted identifiers still resolve in parseMutationTarget.
-    expect(parseMutationTarget('UPDATE "public"."orders" SET note = \'--\' WHERE id = 1')).toMatchObject({
+    expect(parseMutationTarget('UPDATE "public"."orders" SET note = \'--\' WHERE id = 1', SQL_LEXING.impala)).toMatchObject({
       kind: "UPDATE",
       schema: "public",
       table: "orders",

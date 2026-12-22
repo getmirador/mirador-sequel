@@ -78,6 +78,8 @@ describe.skipIf(!RUN_PG)("Sequel live Docker PostgreSQL integration", () => {
       const qr = await pgAdapter.runReadOnlyQuery(pgConn, "SELECT email, tier FROM accounts ORDER BY id");
       expect(qr.rowCount).toBe(2);
       await expect(pgAdapter.runReadOnlyQuery(pgConn, "DELETE FROM accounts")).rejects.toThrow();
+      await expect(pgAdapter.runReadOnlyQuery(pgConn, "SELECT '\\'; COMMIT; DELETE FROM invoices; --'")).rejects.toThrow(/not a read-only query/);
+      expect((await pgAdapter.runReadOnlyQuery(pgConn, "SELECT E'it\\'s; fine' AS note, id FROM invoices")).rowCount).toBe(2);
 
       // EXPLAIN ANALYZE JSON parses cleanly
       const plan = await pgAdapter.explainQuery(pgConn, "SELECT * FROM invoices WHERE account_id = 1", { analyze: true });
@@ -101,6 +103,21 @@ describe.skipIf(!RUN_PG)("Sequel live Docker PostgreSQL integration", () => {
     },
     30_000,
   );
+
+  test("PostgreSQL: db_query can't write where the server takes a backslash as an escape", async () => {
+    await pgAdapter.applyMutation(pgConn, "CREATE TABLE kept (id INT); INSERT INTO kept VALUES (1); ALTER ROLE sequel SET standard_conforming_strings = off");
+    const oldRules = new BunSqlAdapter("postgres");
+    try {
+      const hiddenWrite = "SELECT '\\' || '; COMMIT; DELETE FROM kept; --'";
+      await oldRules.runReadOnlyQuery(pgConn, hiddenWrite);
+      await oldRules.explainQuery(pgConn, hiddenWrite);
+      await expect(oldRules.explainQuery(pgConn, "EXPLAIN DELETE FROM kept", { analyze: true })).rejects.toThrow(/not a read-only query/);
+      expect((await oldRules.runReadOnlyQuery(pgConn, "SELECT id FROM kept")).rowCount).toBe(1);
+    } finally {
+      await oldRules.close();
+      await pgAdapter.applyMutation(pgConn, "ALTER ROLE sequel RESET standard_conforming_strings");
+    }
+  });
 
   test(
     "PostgreSQL: releasing a connection ends its sessions on the server",
@@ -186,6 +203,10 @@ describe.skipIf(!RUN_MYSQL)("Sequel live Docker MySQL integration", () => {
       const qr = await myAdapter.runReadOnlyQuery(myConn, "SELECT name, seats FROM teams ORDER BY id");
       expect(qr.rowCount).toBe(2);
 
+      await expect(myAdapter.runReadOnlyQuery(myConn, "SELECT 1 --1; COMMIT; DELETE FROM members")).rejects.toThrow(/not a read-only query/);
+      await expect(myAdapter.runReadOnlyQuery(myConn, "SELECT 1 /*! INTO OUTFILE '/tmp/x' */")).rejects.toThrow(/leave the comments out/);
+      expect((await myAdapter.runReadOnlyQuery(myConn, "SELECT 'it\\'s; fine' AS note, 3 --1 AS n FROM members # one row")).rows[0]).toMatchObject({ note: "it's; fine" });
+
       const plan = await myAdapter.explainQuery(myConn, "SELECT * FROM members WHERE team_id = 1");
       expect(plan.root.length).toBeGreaterThan(0);
 
@@ -205,6 +226,44 @@ describe.skipIf(!RUN_MYSQL)("Sequel live Docker MySQL integration", () => {
     },
     30_000,
   );
+
+  test("MySQL: db_query can't write where the server takes a backslash as any other character", async () => {
+    const root: ConnectionSecret = { ...myConn, id: "docker-my-root", url: `mysql://root:rootpw@127.0.0.1:${myPort}/sequeldb` };
+    await myAdapter.applyMutation(root, "CREATE TABLE kept (id INT)");
+    await myAdapter.applyMutation(root, "INSERT INTO kept VALUES (1)");
+    const sqlMode = String((await myAdapter.runReadOnlyQuery(root, "SELECT @@GLOBAL.sql_mode AS mode")).rows[0]?.mode);
+    await myAdapter.applyMutation(root, "SET GLOBAL sql_mode = 'NO_BACKSLASH_ESCAPES'");
+    const otherRules = new BunSqlAdapter("mysql");
+    try {
+      for (const read of [otherRules.runReadOnlyQuery.bind(otherRules), otherRules.explainQuery.bind(otherRules)]) {
+        await expect(read(myConn, "SELECT '\\'; COMMIT; DELETE FROM kept; -- '")).rejects.toThrow(/not a read-only query/);
+        await expect(read(root, "SELECT '\\' INTO OUTFILE '/var/lib/mysql-files/leak' #'")).rejects.toThrow(/creates a table or a file/);
+      }
+      expect((await otherRules.runReadOnlyQuery(myConn, "SELECT id FROM kept")).rowCount).toBe(1);
+    } finally {
+      await otherRules.close();
+      await myAdapter.applyMutation(root, `SET GLOBAL sql_mode = '${sqlMode}'`);
+    }
+  });
+
+  test("MySQL: db_query runs the statements that describe the server", async () => {
+    for (const sql of [
+      "SHOW WARNINGS",
+      "SHOW ENGINE INNODB STATUS",
+      "SHOW FULL PROCESSLIST",
+      "SHOW TABLE STATUS",
+      "SHOW INDEX FROM teams",
+      "SHOW GRANTS",
+      "DESCRIBE teams",
+      "EXPLAIN ANALYZE SELECT * FROM teams",
+      "EXPLAIN FORMAT=TREE SELECT * FROM teams",
+      "TABLE teams",
+      "VALUES ROW(1, 2)",
+    ]) {
+      const root: ConnectionSecret = { ...myConn, id: "docker-my-root", url: `mysql://root:rootpw@127.0.0.1:${myPort}/sequeldb` };
+      expect([sql, await myAdapter.runReadOnlyQuery(root, sql).then(() => "ran", (error) => error.message)]).toEqual([sql, "ran"]);
+    }
+  });
 
   test(
     "MySQL: releasing a connection ends its sessions on the server",

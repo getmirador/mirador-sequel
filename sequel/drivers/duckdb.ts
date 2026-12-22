@@ -15,7 +15,7 @@ import {
   type SchemaInfo,
   type TableInfo,
 } from "../model.ts";
-import { analyzeSql, parseMutationTarget, splitStatements } from "../sql-guard.ts";
+import { analyzeSql, parseMutationTarget, splitStatements, SQL_LEXING } from "../sql-guard.ts";
 import type { ApplyResult, DbAdapter, DryRunResult, QueryOptions } from "./types.ts";
 
 const DEFAULT_MAX_ROWS = 200;
@@ -108,7 +108,7 @@ export class DuckDbAdapter implements DbAdapter {
   }
 
   async runReadOnlyQuery(conn: ConnectionSecret, sql: string, options: QueryOptions = {}): Promise<QueryResult> {
-    const analysis = analyzeSql(sql);
+    const analysis = analyzeSql(sql, SQL_LEXING[this.dialect]);
     if (!analysis.isReadOnly) throw new Error(analysis.reason ?? "Only read-only queries are allowed in db_query.");
     if (analysis.statements.length !== 1) throw new Error("db_query runs one read-only statement at a time.");
 
@@ -136,7 +136,7 @@ export class DuckDbAdapter implements DbAdapter {
   }
 
   async explainQuery(conn: ConnectionSecret, sql: string): Promise<ExplainPlan> {
-    const analysis = analyzeSql(sql);
+    const analysis = analyzeSql(sql, SQL_LEXING[this.dialect]);
     if (!analysis.isReadOnly || analysis.statements.length !== 1) throw new Error("EXPLAIN requires a single read-only query.");
     const targetSql = analysis.statements[0]!.replace(/^EXPLAIN\s+/i, "");
     const filePath = resolveDuckDbPath(conn);
@@ -148,8 +148,8 @@ export class DuckDbAdapter implements DbAdapter {
   async dryRunMutation(conn: ConnectionSecret, sql: string, options: { maxDiffRows?: number } = {}): Promise<DryRunResult> {
     const filePath = resolveDuckDbPath(conn);
     if (!existsSync(filePath)) throw new Error(`DuckDB file not found: ${filePath}`);
-    const statements = splitStatements(sql);
-    const targetNames = Array.from(new Set(statements.map(parseMutationTarget).map((t) => t.table).filter((n): n is string => Boolean(n))));
+    const statements = splitStatements(sql, SQL_LEXING[this.dialect]);
+    const targetNames = Array.from(new Set(statements.map((stmt) => parseMutationTarget(stmt, SQL_LEXING[this.dialect])).map((t) => t.table).filter((n): n is string => Boolean(n))));
     const maxDiffRows = options.maxDiffRows ?? 100;
     const tempDir = mkdtempSync(join(tmpdir(), "sequel-duckdb-dryrun-"));
     const tempPath = join(tempDir, basename(filePath));
@@ -199,7 +199,7 @@ export class DuckDbAdapter implements DbAdapter {
   async applyMutation(conn: ConnectionSecret, sql: string): Promise<ApplyResult> {
     if (conn.readOnly) throw new Error(`Connection "${conn.name}" is locked as read-only.`);
     const filePath = resolveDuckDbPath(conn);
-    const statements = splitStatements(sql);
+    const statements = splitStatements(sql, SQL_LEXING[this.dialect]);
     await runDuckDbJson(filePath, `BEGIN TRANSACTION; ${statements.join("; ")}; COMMIT;`, false);
     return { affectedRows: 0, message: `Applied ${statements.length} statement(s) to ${conn.name}.` };
   }
