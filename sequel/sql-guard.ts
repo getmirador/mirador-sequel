@@ -151,6 +151,8 @@ export interface SqlGuardOptions {
   executableComments?: boolean;
   /** Statements need no semicolon between them (SQL Server). */
   semicolonsOptional?: boolean;
+  /** Functions, in lower case, whose call neither a read-only transaction nor a rollback holds back. */
+  lastingFunctions?: ReadonlySet<string>;
 }
 
 const MYSQL_LEXING: SqlGuardOptions = {
@@ -160,12 +162,27 @@ const MYSQL_LEXING: SqlGuardOptions = {
   dashCommentNeedsSpace: true,
   executableComments: true,
 };
+/**
+ * What PostgreSQL and its own extensions do outside the transaction: files, other sessions, the server's state and
+ * replication, and SQL given as text, which this guard can't read. A function somebody wrote can still call any of them,
+ * so this keeps an accident from happening, not a user from what their role allows.
+ */
+const POSTGRES_LASTING_FUNCTIONS: ReadonlySet<string> = new Set([
+  ...["lo_import", "lo_export", "pg_file_write", "pg_file_rename", "pg_file_unlink", "pg_file_sync"],
+  ...["dblink", "dblink_exec", "dblink_open", "dblink_send_query", "query_to_xml", "query_to_xmlschema", "query_to_xml_and_xmlschema"],
+  ...["pg_terminate_backend", "pg_cancel_backend", "pg_reload_conf", "pg_rotate_logfile", "pg_promote"],
+  ...["pg_switch_wal", "pg_create_restore_point", "pg_start_backup", "pg_stop_backup", "pg_backup_start", "pg_backup_stop", "pg_wal_replay_pause", "pg_wal_replay_resume"],
+  ...["pg_create_physical_replication_slot", "pg_create_logical_replication_slot", "pg_copy_physical_replication_slot", "pg_copy_logical_replication_slot"],
+  ...["pg_drop_replication_slot", "pg_replication_slot_advance", "pg_logical_slot_get_changes", "pg_logical_slot_get_binary_changes", "pg_logical_emit_message"],
+  ...["pg_stat_reset", "pg_stat_reset_shared", "pg_stat_reset_single_table_counters", "pg_stat_reset_single_function_counters", "pg_stat_reset_slru", "pg_stat_reset_replication_slot"],
+  ...["pg_stat_reset_subscription_stats", "pg_stat_statements_reset"],
+]);
 const POSTGRES_LEXING: SqlGuardOptions = { backslashEscapes: false, escapeStringPrefix: true, backtickIdentifiers: false, dollarQuotes: true, nestedComments: true };
 const SQLITE_LEXING: SqlGuardOptions = { backslashEscapes: false, bracketIdentifiers: true, dollarQuotes: false };
 
 /** Where each database ends a string, a comment and a statement: a guard that reads them differently can miss a write. */
 export const SQL_LEXING: Record<DbDialect, SqlGuardOptions> = {
-  postgres: POSTGRES_LEXING,
+  postgres: { ...POSTGRES_LEXING, lastingFunctions: POSTGRES_LASTING_FUNCTIONS },
   duckdb: POSTGRES_LEXING,
   mysql: MYSQL_LEXING,
   mariadb: MYSQL_LEXING,
@@ -339,6 +356,15 @@ function wordsOf(stripped: string): string[] {
     .map((t) => t.toUpperCase());
 }
 
+const CALLED_FUNCTION = /(?<![\w$\u0080-\uFFFF])"?([A-Za-z_][\w$]*)"?\s*\(/g;
+
+/** The first function a statement calls that would act for good whatever becomes of the transaction. */
+function lastingFunctionIn(stmt: string, options: SqlGuardOptions): string | undefined {
+  if (!options.lastingFunctions) return undefined;
+  const called = [...stripCommentsAndLiterals(stmt, options).matchAll(CALLED_FUNCTION)].map(([, name]) => name!.toLowerCase());
+  return called.find((name) => options.lastingFunctions!.has(name));
+}
+
 /** What in a T-SQL query would write or run a statement of its own, or null for a plain read. */
 function tsqlSideEffect(stmt: string, options: SqlGuardOptions): { kind: string; reason: string } | null {
   const tokens = wordsOf(stripSql(stmt, { ...options, maskQuotedIdentifiers: true }).replace(TSQL_READS_NAMED_LIKE_WRITES, "("));
@@ -405,6 +431,10 @@ function classifySingle(stmt: string, options: SqlGuardOptions = {}): { kind: st
   const runsIt = !explains || tokens.includes("ANALYZE") || tokens.includes("ANALYSE");
   if ((first === "WITH" || leadsRead) && runsIt && tokens.includes("INTO")) {
     return { kind: "SELECT_INTO", readOnly: false, isDdl: true, reason: "SELECT INTO creates a table or a file." };
+  }
+  const lastingFunction = (first === "WITH" || leadsRead) && runsIt ? lastingFunctionIn(stmt, options) : undefined;
+  if (lastingFunction) {
+    return { kind: lastingFunction.toUpperCase(), readOnly: false, isDdl: false, reason: `What ${lastingFunction}() does lasts even in a read-only transaction.` };
   }
   if (first === "WITH") return { kind: "SELECT", readOnly: true, isDdl: false };
 
@@ -510,7 +540,8 @@ function lastingWordOf(stmt: string, dialect: DbDialect, options: SqlGuardOption
   if (first === "UPDATE" && !words.includes("SET")) return first;
   const text = words.join(" ");
   if (CHANGES_THE_SCHEMA.test(text) && !CHANGES_THE_SCHEMA_ALONE.test(text)) return words.slice(0, words[1] === "OR" ? 4 : 2).join(" ");
-  return dialect === "mysql" || dialect === "mariadb" ? words.find((word) => WRITES_A_FILE_ON_MYSQL.has(word)) : undefined;
+  if (dialect === "mysql" || dialect === "mariadb") return words.find((word) => WRITES_A_FILE_ON_MYSQL.has(word));
+  return lastingFunctionIn(stmt, options);
 }
 
 /** Why a dry run, which rolls back or works on a copy, could still change something for good; null when it can't. */

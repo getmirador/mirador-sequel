@@ -81,6 +81,11 @@ describe.skipIf(!RUN_PG)("Sequel live Docker PostgreSQL integration", () => {
       await expect(pgAdapter.runReadOnlyQuery(pgConn, "SELECT '\\'; COMMIT; DELETE FROM invoices; --'")).rejects.toThrow(/not a read-only query/);
       expect((await pgAdapter.runReadOnlyQuery(pgConn, "SELECT E'it\\'s; fine' AS note, id FROM invoices")).rowCount).toBe(2);
 
+      // A superuser's functions that write files or reload the server do so in a read-only transaction and in one that is rolled back.
+      await expect(pgAdapter.runReadOnlyQuery(pgConn, "SELECT pg_reload_conf()")).rejects.toThrow(/pg_reload_conf\(\) does lasts/);
+      expect((await pgAdapter.dryRunMutation(pgConn, "INSERT INTO invoices (account_id, amount) SELECT 1, lo_export(lo_from_bytea(4242, 'x'), '/tmp/leak')")).caveats[0]).toContain("lo_export");
+      expect((await pgAdapter.runReadOnlyQuery(pgConn, "SELECT pg_stat_file('/tmp/leak', true) AS file")).rows[0]).toMatchObject({ file: null });
+
       // EXPLAIN ANALYZE JSON parses cleanly
       const plan = await pgAdapter.explainQuery(pgConn, "SELECT * FROM invoices WHERE account_id = 1", { analyze: true });
       expect(plan.analyzed).toBe(true);

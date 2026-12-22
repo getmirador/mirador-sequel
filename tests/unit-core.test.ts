@@ -21,6 +21,7 @@ describe("Sequel core helpers, SQL guard, and discovery", () => {
       ["postgres", "LOAD 'lib'", "LOAD"],
       ["postgres", "CREATE OR REPLACE FUNCTION f() RETURNS void LANGUAGE plpgsql AS $$ BEGIN COPY t TO '/tmp/t'; END $$; SELECT f()", "CREATE OR REPLACE FUNCTION"],
       ["postgres", "CREATE EXTENSION dblink", "CREATE EXTENSION"],
+      ["postgres", "UPDATE t SET a = lo_export(b, '/tmp/t')", "lo_export"],
       ["mysql", "UPDATE t SET a = 1; COMMIT", "COMMIT"],
       ["mysql", "CREATE TABLE t (a INT)", "CREATE"],
       ["mysql", "GRANT SELECT ON t TO u", "GRANT"],
@@ -49,6 +50,7 @@ describe("Sequel core helpers, SQL guard, and discovery", () => {
       ["mysql", "INSERT INTO t VALUES (1); WITH old AS (SELECT 1 AS id) DELETE FROM t WHERE id IN (SELECT id FROM old)"],
       ["postgres", "CREATE UNIQUE INDEX i ON t (a); CREATE MATERIALIZED VIEW v AS SELECT 1; DROP TABLE old; COMMENT ON TABLE t IS 'copy'"],
       ["mysql", "REPLACE INTO t VALUES (1)"],
+      ["postgres", "UPDATE t SET lo_export = 'lo_export(1)', a = lo_get(b)"],
       ["mysql", "WITH busy AS (SELECT id FROM t WHERE `load` > 1 AND CAST(a AS CHAR CHARACTER SET utf8mb4) = 'a') UPDATE t SET a = 1 WHERE id IN (SELECT id FROM busy)"],
       ["mssql", "DECLARE @a INT = 1 UPDATE t SET [commit] = @a"],
       ["mssql", "WITH old AS (SELECT 1 AS id) DELETE FROM t WHERE id IN (SELECT id FROM old)"],
@@ -183,6 +185,23 @@ describe("Sequel core helpers, SQL guard, and discovery", () => {
     for (const sql of ["PRAGMA journal_mode(DELETE)", "PRAGMA main.user_version(5)", "PRAGMA user_version = 5", "PRAGMA optimize", "PRAGMA wal_checkpoint(TRUNCATE)", 'PRAGMA "optimize"', "PRAGMA `wal_checkpoint`", "PRAGMA [incremental_vacuum]", 'PRAGMA main."optimize"', "PRAGMA 'optimize'"]) {
       expect([sql, analyzeSql(sql, SQL_LEXING.sqlite).isReadOnly]).toEqual([sql, false]);
     }
+  });
+
+  test("a PostgreSQL function that acts outside the transaction makes no read, however its call is written", () => {
+    const analyzed = (sql: string) => analyzeSql(sql, SQL_LEXING.postgres);
+    const calls = [
+      "SELECT lo_export(4242, '/tmp/leak')",
+      "SELECT pg_catalog . LO_EXPORT/* here */ (4242, '/tmp/leak')",
+      'SELECT "pg_catalog"."lo_export" (4242, $$/tmp/leak$$)',
+      "WITH gone AS (SELECT pg_terminate_backend(pid) FROM pg_stat_activity) SELECT * FROM gone",
+      "SELECT * FROM dblink('dbname=other', 'DELETE FROM t') AS t(a int)",
+      "SELECT query_to_xml('SELECT lo_export(1, ''/tmp/leak'')', true, true, '')",
+      "VALUES (pg_reload_conf())",
+      "EXPLAIN ANALYZE SELECT pg_reload_conf()",
+    ];
+    for (const sql of calls) expect([sql, analyzed(sql).isReadOnly, analyzed(sql).reason]).toEqual([sql, false, expect.stringContaining("lasts even in a read-only transaction")]);
+    const reads = ["SELECT 'lo_export(1)' AS note, lo_export FROM t -- pg_reload_conf()", "SELECT my_lo_export(1), lo_exports(2), lo_get(3)", "EXPLAIN SELECT pg_reload_conf()", "SELECT count(*) FROM dblink"];
+    for (const sql of reads) expect([sql, analyzed(sql).isReadOnly]).toEqual([sql, true]);
   });
 
   test("enforces read-only SQL classification and handles comments, quotes, CTEs, and multi-statement smuggling", () => {
