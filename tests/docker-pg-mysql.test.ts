@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { BunSqlAdapter } from "../sequel/drivers/bun-sql.ts";
 import type { ConnectionSecret } from "../sequel/model.ts";
-import { runDocker, waitUntilReady } from "./docker.ts";
+import { runDocker, tryProposal, waitUntilReady } from "./docker.ts";
 
 const RUN_PG = process.env.SEQUEL_DOCKER_TESTS === "1" || process.env.SEQUEL_DOCKER_PG === "1";
 const RUN_MYSQL = process.env.SEQUEL_DOCKER_TESTS === "1" || process.env.SEQUEL_DOCKER_MYSQL === "1";
@@ -119,6 +119,37 @@ describe.skipIf(!RUN_PG)("Sequel live Docker PostgreSQL integration", () => {
     }
   });
 
+  test("PostgreSQL: a proposal writes what its dry run showed where the server takes a backslash as an escape", async () => {
+    await pgAdapter.applyMutation(pgConn, "CREATE TABLE shown (id INT); INSERT INTO shown VALUES (1); ALTER ROLE sequel SET standard_conforming_strings = off");
+    const oldRules = new BunSqlAdapter("postgres");
+    try {
+      const update = "UPDATE shown SET id = 2 WHERE '\\' <> '; DELETE FROM shown; --'";
+      expect(await oldRules.dryRunMutation(pgConn, update)).toMatchObject({ updatedCount: 1, deletedCount: 0 });
+      await oldRules.applyMutation(pgConn, update);
+      expect((await oldRules.runReadOnlyQuery(pgConn, "SELECT id FROM shown")).rows).toEqual([{ id: 2 }]);
+    } finally {
+      await oldRules.close();
+      await pgAdapter.applyMutation(pgConn, "ALTER ROLE sequel RESET standard_conforming_strings");
+    }
+  });
+
+  test("PostgreSQL: nothing of a proposal is written before it is approved", async () => {
+    await pgAdapter.applyMutation(pgConn, "CREATE TABLE proposed (id INT); INSERT INTO proposed VALUES (1)");
+    for (const sql of [
+      "UPDATE proposed SET id = 2; COMMIT; DELETE FROM proposed",
+      "UPDATE proposed SET id = 2; ROLLBACK; DELETE FROM proposed",
+      "UPDATE proposed SET id = 2; END; DELETE FROM proposed",
+      "COPY proposed TO '/tmp/proposed.csv'",
+      "DO $$ BEGIN COPY proposed TO '/tmp/proposed.csv'; END $$",
+      "CREATE FUNCTION leak() RETURNS void LANGUAGE plpgsql AS $$ BEGIN COPY proposed TO '/tmp/proposed.csv'; END $$; SELECT leak()",
+    ]) {
+      expect([sql, (await tryProposal(pgConn, sql)).dryRunMode]).toEqual([sql, "preview-only"]);
+      expect((await pgAdapter.runReadOnlyQuery(pgConn, "SELECT id FROM proposed")).rows).toEqual([{ id: 1 }]);
+    }
+    expect((await tryProposal(pgConn, "UPDATE proposed SET id = 3; ALTER TABLE proposed ADD COLUMN note TEXT; GRANT SELECT ON proposed TO PUBLIC")).dryRunMode).toBe("transaction-rollback");
+    expect((await pgAdapter.runReadOnlyQuery(pgConn, "SELECT * FROM proposed")).rows).toEqual([{ id: 1 }]);
+  });
+
   test(
     "PostgreSQL: releasing a connection ends its sessions on the server",
     async () => {
@@ -222,7 +253,7 @@ describe.skipIf(!RUN_MYSQL)("Sequel live Docker MySQL integration", () => {
       // DDL dry-run refuses to execute against MySQL (auto-commit safety!)
       const dryDdl = await myAdapter.dryRunMutation(myConn, "ALTER TABLE teams ADD COLUMN region VARCHAR(32)");
       expect(dryDdl.dryRunMode).toBe("preview-only");
-      expect(dryDdl.caveats.some((c) => c.includes("implicitly commits DDL"))).toBe(true);
+      expect(dryDdl.caveats.some((c) => c.includes("can't always take back what ALTER does"))).toBe(true);
     },
     30_000,
   );
@@ -240,6 +271,48 @@ describe.skipIf(!RUN_MYSQL)("Sequel live Docker MySQL integration", () => {
         await expect(read(root, "SELECT '\\' INTO OUTFILE '/var/lib/mysql-files/leak' #'")).rejects.toThrow(/creates a table or a file/);
       }
       expect((await otherRules.runReadOnlyQuery(myConn, "SELECT id FROM kept")).rowCount).toBe(1);
+    } finally {
+      await otherRules.close();
+      await myAdapter.applyMutation(root, `SET GLOBAL sql_mode = '${sqlMode}'`);
+    }
+  });
+
+  test("MySQL: nothing of a proposal is written before it is approved", async () => {
+    const root: ConnectionSecret = { ...myConn, id: "docker-my-root", url: `mysql://root:rootpw@127.0.0.1:${myPort}/sequeldb` };
+    for (const ddl of ["CREATE TABLE proposed (id INT)", "CREATE TABLE no_rollback (id INT) ENGINE = MyISAM"]) await myAdapter.applyMutation(root, ddl);
+    await myAdapter.applyMutation(root, "INSERT INTO proposed VALUES (1); INSERT INTO no_rollback VALUES (1)");
+    const hasLeaked = async () => Object.values((await myAdapter.runReadOnlyQuery(root, "SELECT LOAD_FILE('/var/lib/mysql-files/proposed') IS NOT NULL AS leaked")).rows[0]!)[0];
+    for (const sql of [
+      "UPDATE proposed SET id = 2; COMMIT; DELETE FROM proposed",
+      "UPDATE proposed SET id = 2; GRANT SELECT ON sequeldb.* TO sequel",
+      "/*!50000 DROP TABLE proposed */; UPDATE proposed SET id = 2",
+      "UPDATE proposed SET id = 2; SET autocommit = 1",
+      "DELETE FROM no_rollback",
+      "WITH x AS (SELECT id FROM proposed FOR UPDATE) SELECT id FROM x INTO OUTFILE '/var/lib/mysql-files/proposed'",
+      "UPDATE performance_schema.setup_consumers SET ENABLED = 'NO' WHERE NAME = 'events_waits_history'",
+    ]) {
+      expect([sql, (await tryProposal(root, sql)).dryRunMode]).toEqual([sql, "preview-only"]);
+      expect((await myAdapter.runReadOnlyQuery(root, "SELECT id FROM proposed")).rows).toEqual([{ id: 1 }]);
+      expect((await myAdapter.runReadOnlyQuery(root, "SELECT id FROM no_rollback")).rows).toEqual([{ id: 1 }]);
+    }
+    expect(await hasLeaked()).toBe(0);
+    expect((await tryProposal(root, "UPDATE proposed SET id = 3 WHERE 'no_rollbacks' <> ''")).dryRunMode).toBe("transaction-rollback");
+  });
+
+  test("MySQL: a proposal is tried and applied by the quotes of the session's own sql_mode", async () => {
+    const root: ConnectionSecret = { ...myConn, id: "docker-my-root", url: `mysql://root:rootpw@127.0.0.1:${myPort}/sequeldb` };
+    await myAdapter.applyMutation(root, "CREATE TABLE paths (dir VARCHAR(20))");
+    await myAdapter.applyMutation(root, "INSERT INTO paths VALUES ('/')");
+    const sqlMode = String((await myAdapter.runReadOnlyQuery(root, "SELECT @@GLOBAL.sql_mode AS mode")).rows[0]?.mode);
+    await myAdapter.applyMutation(root, "SET GLOBAL sql_mode = 'NO_BACKSLASH_ESCAPES'");
+    const otherRules = new BunSqlAdapter("mysql");
+    try {
+      const hiddenFile = "UPDATE paths SET dir = 'b'; SELECT '\\' INTO OUTFILE '/var/lib/mysql-files/paths' #'";
+      expect((await otherRules.dryRunMutation(root, hiddenFile)).dryRunMode).toBe("preview-only");
+      const twoUpdates = "UPDATE paths SET dir = 'C:\\'; UPDATE paths SET dir = CONCAT(dir, 'a')";
+      expect(await otherRules.dryRunMutation(root, twoUpdates)).toMatchObject({ dryRunMode: "transaction-rollback", affectedRows: 2 });
+      await otherRules.applyMutation(root, twoUpdates);
+      expect((await otherRules.runReadOnlyQuery(root, "SELECT dir FROM paths")).rows).toEqual([{ dir: "C:\\a" }]);
     } finally {
       await otherRules.close();
       await myAdapter.applyMutation(root, `SET GLOBAL sql_mode = '${sqlMode}'`);

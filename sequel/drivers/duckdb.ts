@@ -15,8 +15,8 @@ import {
   type SchemaInfo,
   type TableInfo,
 } from "../model.ts";
-import { analyzeSql, parseMutationTarget, splitStatements, SQL_LEXING } from "../sql-guard.ts";
-import type { ApplyResult, DbAdapter, DryRunResult, QueryOptions } from "./types.ts";
+import { analyzeSql, parseMutationTarget, splitStatements, SQL_LEXING, whyNotDryRun } from "../sql-guard.ts";
+import { previewOnly, type ApplyResult, type DbAdapter, type DryRunResult, type QueryOptions } from "./types.ts";
 
 const DEFAULT_MAX_ROWS = 200;
 const SNAPSHOT_CAP = 5000;
@@ -33,8 +33,13 @@ function duckdbBin(): string {
   return bin;
 }
 
-async function runDuckDbJson(filePath: string, sql: string, readOnly: boolean): Promise<Record<string, unknown>[]> {
-  const args = ["-json", ...(readOnly ? ["-readonly"] : []), filePath, "-c", sql];
+/** Without it, even a SELECT can turn on a log or a profile that DuckDB writes to a file of the query's choice. */
+const LOCKED_SETTINGS = ["-cmd", "SET lock_configuration = true"];
+
+type DuckDbAccess = "read" | "try" | "write";
+
+async function runDuckDbJson(filePath: string, sql: string, access: DuckDbAccess): Promise<Record<string, unknown>[]> {
+  const args = ["-json", ...(access === "read" ? ["-readonly"] : []), ...(access === "write" ? [] : LOCKED_SETTINGS), filePath, "-c", sql];
   const proc = Bun.spawn([duckdbBin(), ...args], { stdin: "ignore", stdout: "pipe", stderr: "pipe" });
   const [stdout, stderr, code] = await Promise.all([
     new Response(proc.stdout).text(),
@@ -57,7 +62,7 @@ export class DuckDbAdapter implements DbAdapter {
   async testConnection(conn: ConnectionSecret): Promise<{ ok: boolean; version?: string; latencyMs: number }> {
     const start = performance.now();
     const filePath = resolveDuckDbPath(conn);
-    const rows = await runDuckDbJson(filePath, "SELECT version() AS v", true);
+    const rows = await runDuckDbJson(filePath, "SELECT version() AS v", "read");
     const v = rows[0]?.v;
     return { ok: true, version: v ? `DuckDB ${String(v)}` : "DuckDB", latencyMs: Math.round(performance.now() - start) };
   }
@@ -68,12 +73,12 @@ export class DuckDbAdapter implements DbAdapter {
       runDuckDbJson(
         filePath,
         `SELECT table_schema, table_name, table_type FROM information_schema.tables WHERE table_schema NOT IN ('information_schema', 'pg_catalog') ORDER BY table_schema, table_name`,
-        true,
+        "read",
       ),
       runDuckDbJson(
         filePath,
         `SELECT table_schema, table_name, column_name, data_type, is_nullable, column_default FROM information_schema.columns WHERE table_schema NOT IN ('information_schema', 'pg_catalog') ORDER BY table_schema, table_name, ordinal_position`,
-        true,
+        "read",
       ),
     ]);
 
@@ -115,7 +120,7 @@ export class DuckDbAdapter implements DbAdapter {
     const maxRows = Math.min(1000, Math.max(1, options.maxRows ?? DEFAULT_MAX_ROWS));
     const filePath = resolveDuckDbPath(conn);
     const start = performance.now();
-    const rawRows = await runDuckDbJson(filePath, analysis.statements[0]!, true);
+    const rawRows = await runDuckDbJson(filePath, analysis.statements[0]!, "read");
     const truncated = rawRows.length > maxRows;
     const sliced = truncated ? rawRows.slice(0, maxRows) : rawRows;
     const colNames = sliced[0] ? Object.keys(sliced[0]) : [];
@@ -140,7 +145,7 @@ export class DuckDbAdapter implements DbAdapter {
     if (!analysis.isReadOnly || analysis.statements.length !== 1) throw new Error("EXPLAIN requires a single read-only query.");
     const targetSql = analysis.statements[0]!.replace(/^EXPLAIN\s+/i, "");
     const filePath = resolveDuckDbPath(conn);
-    const rows = await runDuckDbJson(filePath, `EXPLAIN ${targetSql}`, true);
+    const rows = await runDuckDbJson(filePath, `EXPLAIN ${targetSql}`, "read");
     const lines = rows.flatMap((r) => String(r.explain_value ?? Object.values(r).join(" ")).split("\n"));
     return parseTextExplain("duckdb", lines);
   }
@@ -150,6 +155,8 @@ export class DuckDbAdapter implements DbAdapter {
     if (!existsSync(filePath)) throw new Error(`DuckDB file not found: ${filePath}`);
     const statements = splitStatements(sql, SQL_LEXING[this.dialect]);
     const targetNames = Array.from(new Set(statements.map((stmt) => parseMutationTarget(stmt, SQL_LEXING[this.dialect])).map((t) => t.table).filter((n): n is string => Boolean(n))));
+    const whyNot = whyNotDryRun(sql, this.dialect);
+    if (whyNot) return previewOnly(targetNames, whyNot);
     const maxDiffRows = options.maxDiffRows ?? 100;
     const tempDir = mkdtempSync(join(tmpdir(), "sequel-duckdb-dryrun-"));
     const tempPath = join(tempDir, basename(filePath));
@@ -159,11 +166,11 @@ export class DuckDbAdapter implements DbAdapter {
       copyFileSync(filePath, tempPath);
       const beforeMap = new Map<string, Record<string, unknown>[]>();
       for (const tbl of targetNames) {
-        const rows = await runDuckDbJson(tempPath, `SELECT * FROM ${q(tbl)} LIMIT ${SNAPSHOT_CAP}`, true).catch(() => []);
+        const rows = await runDuckDbJson(tempPath, `SELECT * FROM ${q(tbl)} LIMIT ${SNAPSHOT_CAP}`, "read").catch(() => []);
         beforeMap.set(tbl, rows);
       }
 
-      await runDuckDbJson(tempPath, `BEGIN TRANSACTION; ${statements.join("; ")}; COMMIT;`, false);
+      await runDuckDbJson(tempPath, `BEGIN TRANSACTION; ${statements.join("; ")}; COMMIT;`, "try");
 
       let insertedCount = 0;
       let updatedCount = 0;
@@ -171,7 +178,7 @@ export class DuckDbAdapter implements DbAdapter {
       let truncated = false;
       const rowDiffs: RowDiffEntry[] = [];
       for (const tbl of targetNames) {
-        const afterRows = await runDuckDbJson(tempPath, `SELECT * FROM ${q(tbl)} LIMIT ${SNAPSHOT_CAP}`, true).catch(() => []);
+        const afterRows = await runDuckDbJson(tempPath, `SELECT * FROM ${q(tbl)} LIMIT ${SNAPSHOT_CAP}`, "read").catch(() => []);
         const diff = computeTableRowDiffs(tbl, beforeMap.get(tbl) ?? [], afterRows, [], Math.max(1, maxDiffRows - rowDiffs.length));
         insertedCount += diff.insertedCount;
         updatedCount += diff.updatedCount;
@@ -200,7 +207,7 @@ export class DuckDbAdapter implements DbAdapter {
     if (conn.readOnly) throw new Error(`Connection "${conn.name}" is locked as read-only.`);
     const filePath = resolveDuckDbPath(conn);
     const statements = splitStatements(sql, SQL_LEXING[this.dialect]);
-    await runDuckDbJson(filePath, `BEGIN TRANSACTION; ${statements.join("; ")}; COMMIT;`, false);
+    await runDuckDbJson(filePath, `BEGIN TRANSACTION; ${statements.join("; ")}; COMMIT;`, "write");
     return { affectedRows: 0, message: `Applied ${statements.length} statement(s) to ${conn.name}.` };
   }
 }

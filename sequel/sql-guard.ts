@@ -4,7 +4,7 @@
  * line comments (-- / #), and nested block comments (/* ... *\/), as each database reads them.
  */
 
-import type { DbDialect } from "./model.ts";
+import { DIALECT_META, type DbDialect } from "./model.ts";
 
 export interface SqlAnalysis {
   statements: string[];
@@ -430,6 +430,10 @@ function classifySingle(stmt: string, options: SqlGuardOptions = {}): { kind: st
   };
 }
 
+const UNCLEAR_PIECE = "A comment or quote in this SQL has no end, or may end or run differently on the server: close every quote and leave the comments out.";
+
+const hasUnclearPiece = (sql: string, options: SqlGuardOptions) => piecesOf(sql, options).some(({ kind }) => kind === "unclear");
+
 /** Analyzes an entire SQL input for read-only safety and statement kinds. */
 export function analyzeSql(sql: string, options: SqlGuardOptions = {}): SqlAnalysis {
   const statements = splitStatements(sql, options);
@@ -443,10 +447,10 @@ export function analyzeSql(sql: string, options: SqlGuardOptions = {}): SqlAnaly
   let hasWrites = false;
   let reason: string | undefined;
 
-  if (piecesOf(sql, options).some(({ kind }) => kind === "unclear")) {
+  if (hasUnclearPiece(sql, options)) {
     isReadOnly = false;
     hasWrites = true;
-    reason = "A comment or quote in this SQL has no end, or may end or run differently on the server: close every quote and leave the comments out.";
+    reason = UNCLEAR_PIECE;
   }
 
   for (const stmt of statements) {
@@ -461,6 +465,61 @@ export function analyzeSql(sql: string, options: SqlGuardOptions = {}): SqlAnaly
   }
 
   return { statements, kinds, isReadOnly, isDdl, hasWrites, reason };
+}
+
+const ROLLED_BACK_BY_MYSQL = new Set(["INSERT", "UPDATE", "DELETE", "REPLACE", "SELECT", "WITH"]);
+/** The first words of what a dry run takes back. Anything else can end the transaction, write a file or bring code that does. */
+const TAKEN_BACK: Partial<Record<DbDialect, Set<string>>> = {
+  postgres: new Set([
+    ...["INSERT", "UPDATE", "DELETE", "MERGE", "TRUNCATE", "SELECT", "WITH", "VALUES", "TABLE"],
+    ...["CREATE", "ALTER", "DROP", "COMMENT", "GRANT", "REVOKE", "REFRESH", "REINDEX", "ANALYZE", "LOCK", "SET", "RESET"],
+  ]),
+  mysql: ROLLED_BACK_BY_MYSQL,
+  mariadb: ROLLED_BACK_BY_MYSQL,
+  duckdb: new Set(["INSERT", "UPDATE", "DELETE", "MERGE", "TRUNCATE", "SELECT", "WITH", "VALUES", "FROM", "CREATE", "ALTER", "DROP", "COMMENT"]),
+};
+const CHANGES_THE_SCHEMA = /^(?:CREATE|ALTER|DROP) /;
+/** Leaves out what runs or loads code, as a function or an extension does, and DuckDB's secrets, which are files. */
+const CHANGES_THE_SCHEMA_ALONE =
+  /^\w+(?: OR REPLACE)?(?: (?:GLOBAL|LOCAL|TEMP|TEMPORARY|UNLOGGED|UNIQUE|RECURSIVE|MATERIALIZED|CONSTRAINT))* (?:TABLE|INDEX|VIEW|SEQUENCE|TYPE|DOMAIN|SCHEMA|TRIGGER|POLICY|RULE|ROLE|STATISTICS|PUBLICATION)\b/;
+const WRITES_A_FILE_ON_MYSQL = new Set(["OUTFILE", "DUMPFILE"]);
+/** The only statements of SQLite that reach files other than the copy a dry run works on. */
+const REACHES_PAST_A_SQLITE_COPY = new Set(["ATTACH", "VACUUM"]);
+const LASTING_ON_SQL_SERVER = new Set([
+  "COMMIT",
+  "ROLLBACK",
+  "EXEC",
+  "EXECUTE",
+  "KILL",
+  "SHUTDOWN",
+  "RECONFIGURE",
+  "BACKUP",
+  "RESTORE",
+  "DBCC",
+  "CHECKPOINT",
+  ...TSQL_RUNS_ELSEWHERE,
+]);
+function lastingWordOf(stmt: string, dialect: DbDialect, options: SqlGuardOptions): string | undefined {
+  const words = statementTokens(stmt, options);
+  const first = words[0];
+  if (first === undefined) return undefined;
+  if (dialect === "sqlite") return REACHES_PAST_A_SQLITE_COPY.has(first) ? first : undefined;
+  if (dialect === "mssql") return TSQL_STATEMENT_STARTS.has(first) || first === "SELECT" || first === "WITH" ? words.find((word) => LASTING_ON_SQL_SERVER.has(word)) : first;
+  if (!TAKEN_BACK[dialect]?.has(first)) return first;
+  // DuckDB's UPDATE EXTENSIONS downloads files.
+  if (first === "UPDATE" && !words.includes("SET")) return first;
+  const text = words.join(" ");
+  if (CHANGES_THE_SCHEMA.test(text) && !CHANGES_THE_SCHEMA_ALONE.test(text)) return words.slice(0, words[1] === "OR" ? 4 : 2).join(" ");
+  return dialect === "mysql" || dialect === "mariadb" ? words.find((word) => WRITES_A_FILE_ON_MYSQL.has(word)) : undefined;
+}
+
+/** Why a dry run, which rolls back or works on a copy, could still change something for good; null when it can't. */
+export function whyNotDryRun(sql: string, dialect: DbDialect, options: SqlGuardOptions = SQL_LEXING[dialect]): string | null {
+  if (hasUnclearPiece(sql, options)) return UNCLEAR_PIECE;
+  const word = splitStatements(sql, options)
+    .map((stmt) => lastingWordOf(stmt, dialect, options))
+    .find((lasting) => lasting !== undefined);
+  return word === undefined ? null : `${DIALECT_META[dialect].label} can't always take back what ${word} does once it has run.`;
 }
 
 /** Extracts target table and optional WHERE clause from a DML statement for dry-run row diffing. */

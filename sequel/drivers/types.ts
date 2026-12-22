@@ -25,6 +25,21 @@ export interface DryRunResult {
   truncated: boolean;
 }
 
+/** What a proposal shows when it can't be tried without changing something for good. */
+export function previewOnly(affectedTables: string[], whyNotTried: string): DryRunResult {
+  return {
+    dryRunMode: "preview-only",
+    caveats: [whyNotTried, "The dry run was skipped, so nothing has run yet. Review the SQL carefully before clicking Apply."],
+    affectedTables,
+    insertedCount: 0,
+    updatedCount: 0,
+    deletedCount: 0,
+    affectedRows: 0,
+    rowDiffs: [],
+    truncated: false,
+  };
+}
+
 export interface ApplyResult {
   affectedRows: number;
   message: string;

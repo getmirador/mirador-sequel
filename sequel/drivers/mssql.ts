@@ -15,8 +15,8 @@ import {
   type SchemaInfo,
   type TableInfo,
 } from "../model.ts";
-import { analyzeSql, parseMutationTarget, splitStatements, SQL_LEXING } from "../sql-guard.ts";
-import type { ApplyResult, DbAdapter, DryRunResult, QueryOptions } from "./types.ts";
+import { analyzeSql, parseMutationTarget, splitStatements, SQL_LEXING, whyNotDryRun } from "../sql-guard.ts";
+import { previewOnly, type ApplyResult, type DbAdapter, type DryRunResult, type QueryOptions } from "./types.ts";
 
 const DEFAULT_MAX_ROWS = 200;
 const SNAPSHOT_CAP = 5000;
@@ -400,6 +400,9 @@ export class MssqlAdapter implements DbAdapter {
         tableRefs.set(key.toLowerCase(), { schema: t.schema, table: t.table });
       }
     }
+    const affectedTables = Array.from(tableRefs.values()).map((r) => (r.schema ? `${r.schema}.${r.table}` : r.table));
+    const whyNot = whyNotDryRun(sql, this.dialect);
+    if (whyNot) return previewOnly(affectedTables, whyNot);
     const quoteRef = (r: { schema?: string; table: string }) => (r.schema ? `${q(r.schema)}.${q(r.table)}` : q(r.table));
     const schema = await this.introspectSchema(conn).catch(() => null);
 
@@ -446,7 +449,7 @@ export class MssqlAdapter implements DbAdapter {
         return {
           dryRunMode: "transaction-rollback",
           caveats: ["Dry-run executed inside a SQL Server transaction and rolled back cleanly — no changes were committed."],
-          affectedTables: Array.from(tableRefs.values()).map((r) => (r.schema ? `${r.schema}.${r.table}` : r.table)),
+          affectedTables,
           insertedCount,
           updatedCount,
           deletedCount,

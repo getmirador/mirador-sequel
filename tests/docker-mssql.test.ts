@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { MssqlAdapter } from "../sequel/drivers/mssql.ts";
 import type { ConnectionSecret, ExplainNode } from "../sequel/model.ts";
 import { SQL_LEXING } from "../sequel/sql-guard.ts";
-import { runDocker, waitUntilReady } from "./docker.ts";
+import { runDocker, tryProposal, waitUntilReady } from "./docker.ts";
 
 const RUN_MSSQL = process.env.SEQUEL_DOCKER_TESTS === "1" || process.env.SEQUEL_DOCKER_MSSQL === "1";
 const PASSWORD = "Sequel-test-1234";
@@ -109,6 +109,19 @@ describe.skipIf(!RUN_MSSQL)("Sequel live Docker SQL Server that forces encryptio
         SQL_LEXING.mssql.semicolonsOptional = semicolonsOptional;
       }
       expect(await rowsKept()).toBe(2);
+    },
+    30_000,
+  );
+
+  test(
+    "SQL Server: nothing of a proposal is written before it is approved",
+    async () => {
+      await adapter.applyMutation(urlConn, "CREATE TABLE proposed (id INT); INSERT INTO proposed VALUES (1)");
+      for (const sql of ["UPDATE proposed SET id = 2 COMMIT DELETE FROM proposed", "UPDATE proposed SET id = 2; COMMIT; DELETE FROM proposed", "EXEC('COMMIT; DELETE FROM proposed')"]) {
+        expect([sql, (await tryProposal(urlConn, sql)).dryRunMode]).toEqual([sql, "preview-only"]);
+        expect((await adapter.runReadOnlyQuery(urlConn, "SELECT id FROM proposed")).rows).toEqual([{ id: 1 }]);
+      }
+      expect((await tryProposal(urlConn, "UPDATE proposed SET id = 3")).dryRunMode).toBe("transaction-rollback");
     },
     30_000,
   );

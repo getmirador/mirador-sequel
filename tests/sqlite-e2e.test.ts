@@ -1,11 +1,12 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { CanvasPluginStorage } from "../mirador/api.ts";
 import host from "../host.ts";
-import type { MutationProposal, SequelCanvasItemData, SequelTabState } from "../sequel/model.ts";
+import type { ConnectionSecret, MutationProposal, SequelCanvasItemData, SequelTabState } from "../sequel/model.ts";
+import { tryProposal } from "./docker.ts";
 import { fakeConversation, memoryStorage, openWorkspaceTab } from "./fakes.ts";
 
 function forgetWhoProposed(storage: CanvasPluginStorage) {
@@ -130,6 +131,13 @@ describe("Sequel SQLite end-to-end tools and transactional dry-run diffs", () =>
     await host.action!(secondProp, { type: "reject-proposal", note: "Keep order" }, ctx);
     expect(published[4]?.data.kind === "proposal" && published[4].data.proposal.status).toBe("rejected");
     expect(prompts.some((p) => p.includes("Rejected SQL proposal"))).toBe(true);
+  });
+
+  test("a proposal that reaches another file isn't tried before it is approved", async () => {
+    const otherPath = join(dir, "other.sqlite");
+    const conn = { id: "shop", name: "Shop", dialect: "sqlite", source: "manual", filePath: dbPath } as ConnectionSecret;
+    expect((await tryProposal(conn, `ATTACH '${otherPath}' AS other; CREATE TABLE other.leak AS SELECT * FROM users`)).dryRunMode).toBe("preview-only");
+    expect(existsSync(otherPath)).toBe(false);
   });
 
   test("a proposal applied in the Sequel tab shows as applied on its card and its agent hears once", async () => {

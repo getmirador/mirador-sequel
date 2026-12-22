@@ -18,8 +18,8 @@ import {
   type SchemaInfo,
   type TableInfo,
 } from "../model.ts";
-import { analyzeSql, parseMutationTarget, splitStatements, SQL_LEXING } from "../sql-guard.ts";
-import type { ApplyResult, DbAdapter, DryRunResult, QueryOptions } from "./types.ts";
+import { analyzeSql, parseMutationTarget, splitStatements, SQL_LEXING, whyNotDryRun } from "../sql-guard.ts";
+import { previewOnly, type ApplyResult, type DbAdapter, type DryRunResult, type QueryOptions } from "./types.ts";
 
 const DEFAULT_MAX_ROWS = 200;
 const SNAPSHOT_CAP = 5000;
@@ -221,6 +221,9 @@ export class SqliteAdapter implements DbAdapter {
     const statements = splitStatements(sql, SQL_LEXING[this.dialect]);
     if (statements.length === 0) throw new Error("Proposal SQL is empty.");
     if (filePath === ":memory:") throw new Error("Cannot dry-run mutations on an in-memory SQLite database.");
+    const parsedTargets = statements.map((stmt) => parseMutationTarget(stmt, SQL_LEXING[this.dialect]));
+    const whyNot = whyNotDryRun(sql, this.dialect);
+    if (whyNot) return previewOnly([...new Set(parsedTargets.flatMap(({ table }) => table ?? []))], whyNot);
 
     const maxDiffRows = options.maxDiffRows ?? 100;
     const tempDir = mkdtempSync(join(tmpdir(), "sequel-sqlite-dryrun-"));
@@ -233,7 +236,6 @@ export class SqliteAdapter implements DbAdapter {
 
       const db = new Database(tempDbPath);
       try {
-        const parsedTargets = statements.map((stmt) => parseMutationTarget(stmt, SQL_LEXING[this.dialect]));
         const targetNames = new Set<string>();
         const existingTables = new Set(
           db

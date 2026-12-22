@@ -28,6 +28,7 @@ A [Mirador](https://github.com/getmirador/mirador) plugin bringing a **multi-dat
 - **Agent-drafted connections (`db_add_connection`):** the agent publishes an **Add database** card filled in with the host, port, database, user, TLS mode and read-only choice it found. You type the password, test the connection and save it, and the agent hears the new connection's id. Passwords and tokens never pass through the chat: the tool refuses them.
 - **Safe transactional write approvals (`db_propose`):**
   - Dry-runs proposed `INSERT`/`UPDATE`/`DELETE`/`DDL` statements inside `BEGIN…ROLLBACK` (PostgreSQL, MySQL/MariaDB DML, SQL Server) or on an isolated temp copy (SQLite, DuckDB), capturing exact before/after row diffs and publishing an **Apply / Reject** approval card on the canvas.
+  - Shows a proposal without a dry run, saying why, when a rollback or a temp copy couldn't take back what it does, such as a `COMMIT`, a `COPY` to a file, or a write to a MyISAM table.
 
 ## Developing
 
@@ -35,6 +36,6 @@ A [Mirador](https://github.com/getmirador/mirador) plugin bringing a **multi-dat
 bun install
 bun run typecheck
 bun run test
-SEQUEL_DOCKER_TESTS=1 bun test docker   # optional live Docker PostgreSQL, MySQL, MariaDB and SQL Server tests
+SEQUEL_DOCKER_TESTS=1 bun test docker   # optional live Docker PostgreSQL, MySQL, MariaDB, SQL Server and DuckDB tests
 bun run build
 ```

@@ -8,9 +8,57 @@ import { computeTableRowDiffs } from "../sequel/diff-engine.ts";
 import { discoverWorkspaceConnections } from "../sequel/discovery.ts";
 import { parseMssqlExplain, parseMySqlExplain, parsePostgresExplain, parseSqliteExplain, parseTextExplain } from "../sequel/explain-parser.ts";
 import { type DbDialect, inferDialectFromTarget, redactUrl, scrubSecrets, toPublicConnection } from "../sequel/model.ts";
-import { analyzeSql, parseMutationTarget, splitStatements, SQL_LEXING } from "../sequel/sql-guard.ts";
+import { analyzeSql, parseMutationTarget, splitStatements, SQL_LEXING, whyNotDryRun } from "../sequel/sql-guard.ts";
 
 describe("Sequel core helpers, SQL guard, and discovery", () => {
+  test("a dry run is skipped for what a rollback or a copy of the file can't take back", () => {
+    const lasting: [DbDialect, string, string][] = [
+      ["postgres", "UPDATE t SET a = 1; commit; DELETE FROM t", "COMMIT"],
+      ["postgres", "INSERT INTO t VALUES (1); PREPARE TRANSACTION 'kept'", "PREPARE"],
+      ["postgres", "COPY t TO PROGRAM 'cat'", "COPY"],
+      ["postgres", "DO $$ BEGIN COPY t TO '/tmp/t'; END $$", "DO"],
+      ["postgres", "CALL tidy()", "CALL"],
+      ["postgres", "LOAD 'lib'", "LOAD"],
+      ["postgres", "CREATE OR REPLACE FUNCTION f() RETURNS void LANGUAGE plpgsql AS $$ BEGIN COPY t TO '/tmp/t'; END $$; SELECT f()", "CREATE OR REPLACE FUNCTION"],
+      ["postgres", "CREATE EXTENSION dblink", "CREATE EXTENSION"],
+      ["mysql", "UPDATE t SET a = 1; COMMIT", "COMMIT"],
+      ["mysql", "CREATE TABLE t (a INT)", "CREATE"],
+      ["mysql", "GRANT SELECT ON t TO u", "GRANT"],
+      ["mariadb", "CALL tidy()", "CALL"],
+      ["mysql", "SELECT a FROM t INTO OUTFILE '/tmp/t'", "OUTFILE"],
+      ["mysql", "WITH x AS (SELECT a FROM t FOR UPDATE) SELECT a FROM x INTO DUMPFILE '/tmp/t'", "DUMPFILE"],
+      ["mssql", "UPDATE t SET a = 1 COMMIT DELETE FROM t", "COMMIT"],
+      ["mssql", "INSERT INTO t EXEC tidy", "EXEC"],
+      ["mssql", "tidy 1", "TIDY"],
+      ["sqlite", "ATTACH 'other.db' AS other; DELETE FROM other.t", "ATTACH"],
+      ["sqlite", "VACUUM INTO 'other.db'", "VACUUM"],
+      ["duckdb", "COPY t TO 'other.csv'", "COPY"],
+      ["duckdb", "PREPARE out AS EXPORT DATABASE 'folder'; EXECUTE out", "PREPARE"],
+      ["duckdb", "SET profiling_output = 'out.json'; UPDATE t SET a = 1", "SET"],
+      ["duckdb", "CALL enable_logging(storage = 'file')", "CALL"],
+      ["duckdb", "UPDATE EXTENSIONS", "UPDATE"],
+      ["duckdb", "CREATE PERSISTENT SECRET s (TYPE s3)", "CREATE PERSISTENT"],
+    ];
+    for (const [dialect, sql, word] of lasting) expect([dialect, sql, whyNotDryRun(sql, dialect)]).toEqual([dialect, sql, expect.stringContaining(`can't always take back what ${word} does`)]);
+    expect(whyNotDryRun("UPDATE t SET a = 1; /*!50000 DROP TABLE t */", "mysql")).toContain("may end or run differently on the server");
+  });
+
+  test("a dry run goes ahead for writes that a rollback or a copy of the file takes back", () => {
+    const takenBack: [DbDialect, string][] = [
+      ["postgres", "UPDATE t SET note = 'commit; copy'; ALTER TABLE t ADD COLUMN \"end\" INT; UPDATE t SET a = CASE WHEN a = 1 THEN 2 END"],
+      ["mysql", "INSERT INTO t VALUES (1); WITH old AS (SELECT 1 AS id) DELETE FROM t WHERE id IN (SELECT id FROM old)"],
+      ["postgres", "CREATE UNIQUE INDEX i ON t (a); CREATE MATERIALIZED VIEW v AS SELECT 1; DROP TABLE old; COMMENT ON TABLE t IS 'copy'"],
+      ["mysql", "REPLACE INTO t VALUES (1)"],
+      ["mysql", "WITH busy AS (SELECT id FROM t WHERE `load` > 1 AND CAST(a AS CHAR CHARACTER SET utf8mb4) = 'a') UPDATE t SET a = 1 WHERE id IN (SELECT id FROM busy)"],
+      ["mssql", "DECLARE @a INT = 1 UPDATE t SET [commit] = @a"],
+      ["mssql", "WITH old AS (SELECT 1 AS id) DELETE FROM t WHERE id IN (SELECT id FROM old)"],
+      ["sqlite", "CREATE TABLE t (a INT); INSERT INTO t VALUES (1)"],
+      ["sqlite", "UPDATE t SET attach = 1, vacuum = 0"],
+      ["duckdb", "UPDATE t SET note = 'copy', secret = 1, load = 2; CREATE OR REPLACE TEMP TABLE secret (a INT)"],
+    ];
+    for (const [dialect, sql] of takenBack) expect([dialect, sql, whyNotDryRun(sql, dialect)]).toEqual([dialect, sql, null]);
+  });
+
   test("infers dialects across all 8 supported DB engines", () => {
     expect(inferDialectFromTarget("postgres://u:p@localhost:5432/app")).toBe("postgres");
     expect(inferDialectFromTarget("postgresql://u:p@host/db")).toBe("postgres");

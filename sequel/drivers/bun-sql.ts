@@ -15,8 +15,8 @@ import {
   type SchemaInfo,
   type TableInfo,
 } from "../model.ts";
-import { analyzeSql, parseMutationTarget, splitStatements, SQL_LEXING, type SqlAnalysis, type SqlGuardOptions } from "../sql-guard.ts";
-import type { ApplyResult, DbAdapter, DryRunResult, QueryOptions } from "./types.ts";
+import { analyzeSql, parseMutationTarget, splitStatements, SQL_LEXING, whyNotDryRun, type SqlAnalysis, type SqlGuardOptions } from "../sql-guard.ts";
+import { previewOnly, type ApplyResult, type DbAdapter, type DryRunResult, type QueryOptions } from "./types.ts";
 
 const DEFAULT_MAX_ROWS = 200;
 const DEFAULT_TIMEOUT_MS = 15_000;
@@ -121,6 +121,13 @@ async function runOneStatement(connection: ReservedSQL | TransactionSQL, text: s
     if (errnoOf(error) === NOT_FOR_PREPARED_STATEMENTS) return connection.unsafe(text);
     throw error;
   }
+}
+
+/** Whether the name stands on its own somewhere in the SQL, whether quoted or not; a quote inside a name is written twice. */
+function namesTable(sqlText: string, name: string): boolean {
+  const text = sqlText.replace(/([`"])\1/g, "$1");
+  const literalName = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?<![\\w$\u0080-\uFFFF])${literalName}(?![\\w$\u0080-\uFFFF])`, "i").test(text);
 }
 
 function assertOneRead(analysis: SqlAnalysis) {
@@ -512,13 +519,19 @@ export class BunSqlAdapter implements DbAdapter {
     });
   }
 
+  /** Where this session of the server ends its strings, which on MySQL its sql_mode decides. */
+  private async lexingOf(session: SQL | TransactionSQL): Promise<SqlGuardOptions> {
+    if (this.dialect === "postgres") return SQL_LEXING.postgres;
+    const [mode] = toRowArray(await session.unsafe("SELECT @@SESSION.sql_mode AS sql_mode"));
+    return mysqlLexingFor(String(mode?.sql_mode ?? ""));
+  }
+
   /** Runs what `read` asks for in a transaction that is rolled back, once `statement` is also a read by the session's own sql_mode. */
   private async readOnMySql(sql: SQL, statement: string, read: (run: (text: string) => Promise<unknown>) => Promise<unknown>): Promise<Record<string, unknown>[]> {
     const reserved = await sql.reserve();
     try {
       await this.beginReadOnMySql(reserved);
-      const [session] = toRowArray(await reserved.unsafe("SELECT @@SESSION.sql_mode AS sql_mode"));
-      assertOneRead(analyzeSql(statement, mysqlLexingFor(String(session?.sql_mode ?? ""))));
+      assertOneRead(analyzeSql(statement, await this.lexingOf(reserved)));
       return toRowArray(await read((text) => runOneStatement(reserved, text)));
     } finally {
       await reserved.unsafe("ROLLBACK").catch(() => {});
@@ -560,11 +573,28 @@ export class BunSqlAdapter implements DbAdapter {
   }
 
   async dryRunMutation(conn: ConnectionSecret, sqlText: string, options: { maxDiffRows?: number } = {}): Promise<DryRunResult> {
-    const analysis = analyzeSql(sqlText, SQL_LEXING[this.dialect]);
+    const sql = await this.clientFor(conn);
+    const schema = await this.introspectSchema(conn).catch(() => null);
+    let result: DryRunResult | null = null;
+    try {
+      await sql.begin(async (tx) => {
+        result = await this.tryInTransaction(tx, sqlText, schema, options.maxDiffRows ?? 100);
+        // Always abort transaction so Bun issues ROLLBACK and leaves the live DB untouched!
+        throw new RollbackSentinel();
+      });
+    } catch (err) {
+      if (!(err instanceof RollbackSentinel)) throw err;
+    }
+    if (!result) throw new Error("Dry-run transaction completed without capturing diff.");
+    return result;
+  }
+
+  private async tryInTransaction(tx: TransactionSQL, sqlText: string, schema: SchemaInfo | null, maxDiffRows: number): Promise<DryRunResult> {
+    const lexing = await this.lexingOf(tx);
+    const analysis = analyzeSql(sqlText, lexing);
     if (analysis.statements.length === 0) throw new Error("Proposal SQL is empty.");
 
-    const maxDiffRows = options.maxDiffRows ?? 100;
-    const parsedTargets = analysis.statements.map((stmt) => parseMutationTarget(stmt, SQL_LEXING[this.dialect]));
+    const parsedTargets = analysis.statements.map((stmt) => parseMutationTarget(stmt, lexing));
     const tableRefs = new Map<string, { schema?: string; table: string }>();
     for (const t of parsedTargets) {
       if (t.table) {
@@ -574,26 +604,11 @@ export class BunSqlAdapter implements DbAdapter {
     }
     const affectedTables = Array.from(tableRefs.values()).map((r) => (r.schema ? `${r.schema}.${r.table}` : r.table));
 
-    // MySQL/MariaDB implicitly commit DDL (CREATE/ALTER/DROP/TRUNCATE) and CANNOT roll them back!
-    if (this.dialect !== "postgres" && analysis.isDdl) {
-      return {
-        dryRunMode: "preview-only",
-        caveats: [
-          `${DIALECT_META[this.dialect].label} implicitly commits DDL statements (${analysis.kinds.join(", ")}) and cannot roll them back.`,
-          "Dry-run was skipped for safety. Review the SQL carefully before clicking Apply.",
-        ],
-        affectedTables,
-        insertedCount: 0,
-        updatedCount: 0,
-        deletedCount: 0,
-        affectedRows: 0,
-        rowDiffs: [],
-        truncated: false,
-      };
-    }
+    const whyNot = whyNotDryRun(sqlText, this.dialect, lexing);
+    if (whyNot) return previewOnly(affectedTables, whyNot);
 
-    const sql = await this.clientFor(conn);
-    const schema = await this.introspectSchema(conn).catch(() => null);
+    const keptTable = this.dialect === "postgres" ? undefined : await this.namedTableWithoutRollback(tx, sqlText);
+    if (keptTable) return previewOnly(affectedTables, `The storage engine of "${keptTable}" has no transactions, so a write there can't be rolled back.`);
     const q = DIALECT_META[this.dialect].quoteId;
 
     const findPkCols = (ref: { schema?: string; table: string }): string[] => {
@@ -609,91 +624,86 @@ export class BunSqlAdapter implements DbAdapter {
     const quoteRef = (ref: { schema?: string; table: string }) =>
       ref.schema ? `${q(ref.schema)}.${q(ref.table)}` : q(ref.table);
 
-    let captured: DryRunResult | null = null;
-    try {
-      await sql.begin(async (tx) => {
-        if (this.dialect === "postgres") {
-          await tx.unsafe(`SET LOCAL statement_timeout = '15000ms'`);
-        }
-
-        const beforeSnapshots = new Map<string, Record<string, unknown>[]>();
-        for (const [key, ref] of tableRefs) {
-          try {
-            const rows = toRowArray(await tx.unsafe(`SELECT * FROM ${quoteRef(ref)} LIMIT ${SNAPSHOT_CAP}`));
-            beforeSnapshots.set(key, rows);
-          } catch {
-            // Table may not exist yet (e.g. CREATE TABLE in Postgres).
-          }
-        }
-
-        let totalAffected = 0;
-        for (const stmt of analysis.statements) {
-          const res = await tx.unsafe(stmt);
-          totalAffected += affectedCountOf(res);
-        }
-
-        let insertedCount = 0;
-        let updatedCount = 0;
-        let deletedCount = 0;
-        let truncated = false;
-        const rowDiffs: RowDiffEntry[] = [];
-        const caveats: string[] = [
-          `Dry-run executed inside a ${DIALECT_META[this.dialect].label} transaction and rolled back cleanly — no changes were committed.`,
-        ];
-        if (this.dialect === "postgres" && analysis.isDdl) {
-          caveats.push("DDL executed inside a PostgreSQL transaction and was rolled back; sequences/locks still apply on real execution.");
-        }
-
-        for (const [key, ref] of tableRefs) {
-          const display = ref.schema ? `${ref.schema}.${ref.table}` : ref.table;
-          const beforeRows = beforeSnapshots.get(key) ?? [];
-          let afterRows: Record<string, unknown>[] = [];
-          try {
-            afterRows = toRowArray(await tx.unsafe(`SELECT * FROM ${quoteRef(ref)} LIMIT ${SNAPSHOT_CAP}`));
-          } catch {
-            afterRows = [];
-          }
-          if (beforeRows.length >= SNAPSHOT_CAP || afterRows.length >= SNAPSHOT_CAP) {
-            caveats.push(`Table "${display}" exceeds ${SNAPSHOT_CAP} rows; diff preview is capped at the first ${SNAPSHOT_CAP} rows.`);
-          }
-          const pkCols = findPkCols(ref);
-          const diff = computeTableRowDiffs(display, beforeRows, afterRows, pkCols, Math.max(1, maxDiffRows - rowDiffs.length));
-          insertedCount += diff.insertedCount;
-          updatedCount += diff.updatedCount;
-          deletedCount += diff.deletedCount;
-          rowDiffs.push(...diff.diffs);
-          if (diff.truncated || rowDiffs.length >= maxDiffRows) truncated = true;
-        }
-
-        captured = {
-          dryRunMode: "transaction-rollback",
-          caveats,
-          affectedTables,
-          insertedCount,
-          updatedCount,
-          deletedCount,
-          affectedRows: Math.max(totalAffected, insertedCount + updatedCount + deletedCount),
-          rowDiffs,
-          truncated,
-        };
-
-        // Always abort transaction so Bun issues ROLLBACK and leaves the live DB untouched!
-        throw new RollbackSentinel();
-      });
-    } catch (err) {
-      if (!(err instanceof RollbackSentinel)) throw err;
+    if (this.dialect === "postgres") {
+      await tx.unsafe(`SET LOCAL standard_conforming_strings = on`);
+      await tx.unsafe(`SET LOCAL statement_timeout = '15000ms'`);
     }
 
-    if (!captured) throw new Error("Dry-run transaction completed without capturing diff.");
-    return captured;
+    // A table may not exist yet, or no more.
+    const rowsNowIn = (ref: { schema?: string; table: string }) =>
+      tx
+        .unsafe(`SELECT * FROM ${quoteRef(ref)} LIMIT ${SNAPSHOT_CAP}`)
+        .then(toRowArray)
+        .catch((): Record<string, unknown>[] => []);
+
+    const beforeSnapshots = new Map<string, Record<string, unknown>[]>();
+    for (const [key, ref] of tableRefs) beforeSnapshots.set(key, await rowsNowIn(ref));
+
+    let totalAffected = 0;
+    for (const stmt of analysis.statements) {
+      totalAffected += affectedCountOf(await runOneStatement(tx, stmt));
+    }
+
+    let insertedCount = 0;
+    let updatedCount = 0;
+    let deletedCount = 0;
+    let truncated = false;
+    const rowDiffs: RowDiffEntry[] = [];
+    const caveats: string[] = [
+      `Dry-run executed inside a ${DIALECT_META[this.dialect].label} transaction and rolled back cleanly — no changes were committed.`,
+    ];
+    if (this.dialect === "postgres" && analysis.isDdl) {
+      caveats.push("DDL executed inside a PostgreSQL transaction and was rolled back; sequences/locks still apply on real execution.");
+    }
+
+    for (const [key, ref] of tableRefs) {
+      const display = ref.schema ? `${ref.schema}.${ref.table}` : ref.table;
+      const beforeRows = beforeSnapshots.get(key) ?? [];
+      const afterRows = await rowsNowIn(ref);
+      if (beforeRows.length >= SNAPSHOT_CAP || afterRows.length >= SNAPSHOT_CAP) {
+        caveats.push(`Table "${display}" exceeds ${SNAPSHOT_CAP} rows; diff preview is capped at the first ${SNAPSHOT_CAP} rows.`);
+      }
+      const pkCols = findPkCols(ref);
+      const diff = computeTableRowDiffs(display, beforeRows, afterRows, pkCols, Math.max(1, maxDiffRows - rowDiffs.length));
+      insertedCount += diff.insertedCount;
+      updatedCount += diff.updatedCount;
+      deletedCount += diff.deletedCount;
+      rowDiffs.push(...diff.diffs);
+      if (diff.truncated || rowDiffs.length >= maxDiffRows) truncated = true;
+    }
+
+    return {
+      dryRunMode: "transaction-rollback",
+      caveats,
+      affectedTables,
+      insertedCount,
+      updatedCount,
+      deletedCount,
+      affectedRows: Math.max(totalAffected, insertedCount + updatedCount + deletedCount),
+      rowDiffs,
+      truncated,
+    };
+  }
+
+  /** A table on MySQL that keeps what is written in spite of a rollback, as MyISAM does, and that the SQL names. */
+  private async namedTableWithoutRollback(sql: TransactionSQL, sqlText: string): Promise<string | undefined> {
+    const rows = toRowArray(
+      await sql.unsafe(
+        `SELECT TABLE_NAME AS name, TABLE_SCHEMA AS db, TABLE_SCHEMA = DATABASE() AS is_current FROM information_schema.TABLES
+         WHERE TABLE_TYPE = 'BASE TABLE' AND ENGINE NOT IN (SELECT ENGINE FROM information_schema.ENGINES WHERE TRANSACTIONS = 'YES')`,
+      ),
+    );
+    const isNamed = (name: unknown) => namesTable(sqlText, String(name));
+    const kept = rows.find(({ name, db, is_current }) => isNamed(name) && (Number(is_current) === 1 || isNamed(db)));
+    return kept && String(kept.name);
   }
 
   async applyMutation(conn: ConnectionSecret, sqlText: string): Promise<ApplyResult> {
     if (conn.readOnly) throw new Error(`Connection "${conn.name}" is locked as read-only.`);
-    const analysis = analyzeSql(sqlText, SQL_LEXING[this.dialect]);
+    const sql = await this.clientFor(conn);
+    const analysis = analyzeSql(sqlText, await this.lexingOf(sql));
     if (analysis.statements.length === 0) throw new Error("Mutation SQL is empty.");
 
-    const sql = await this.clientFor(conn);
     // For MySQL/MariaDB DDL, execute directly because DDL auto-commits; otherwise wrap atomically in a transaction.
     if (this.dialect !== "postgres" && analysis.isDdl) {
       let total = 0;
@@ -706,10 +716,13 @@ export class BunSqlAdapter implements DbAdapter {
       };
     }
 
+    const isPostgres = this.dialect === "postgres";
     const total = await sql.begin(async (tx) => {
+      // As in the dry run, so what is applied is what was shown.
+      if (isPostgres) await tx.unsafe(`SET LOCAL standard_conforming_strings = on`);
       let sum = 0;
       for (const stmt of analysis.statements) {
-        sum += affectedCountOf(await tx.unsafe(stmt));
+        sum += affectedCountOf(await (isPostgres ? runOneStatement(tx, stmt) : tx.unsafe(stmt)));
       }
       return sum;
     });
