@@ -2,7 +2,7 @@
   "name": "sequel",
   "title": "Sequel",
   "icon": "icon.svg",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "api": 39,
   "scope": "workspace",
   "defaultWorkspaces": "chosen",
