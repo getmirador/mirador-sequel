@@ -155,12 +155,15 @@ export interface SqlGuardOptions {
   lastingFunctions?: ReadonlySet<string>;
 }
 
+/** PostgreSQL's and MariaDB's, whose sequences a rollback leaves where they were set. */
+const SETS_A_SEQUENCE = "setval";
 const MYSQL_LEXING: SqlGuardOptions = {
   doubleQuoteBackslashEscape: true,
   dollarQuotes: false,
   hashComments: true,
   dashCommentNeedsSpace: true,
   executableComments: true,
+  lastingFunctions: new Set([SETS_A_SEQUENCE]),
 };
 /**
  * What PostgreSQL and its own extensions do outside the transaction: files, other sessions, the server's state and
@@ -176,6 +179,7 @@ const POSTGRES_LASTING_FUNCTIONS: ReadonlySet<string> = new Set([
   ...["pg_drop_replication_slot", "pg_replication_slot_advance", "pg_logical_slot_get_changes", "pg_logical_slot_get_binary_changes", "pg_logical_emit_message"],
   ...["pg_stat_reset", "pg_stat_reset_shared", "pg_stat_reset_single_table_counters", "pg_stat_reset_single_function_counters", "pg_stat_reset_slru", "pg_stat_reset_replication_slot"],
   ...["pg_stat_reset_subscription_stats", "pg_stat_statements_reset"],
+  SETS_A_SEQUENCE,
 ]);
 const POSTGRES_LEXING: SqlGuardOptions = { backslashEscapes: false, escapeStringPrefix: true, backtickIdentifiers: false, dollarQuotes: true, nestedComments: true };
 const SQLITE_LEXING: SqlGuardOptions = { backslashEscapes: false, bracketIdentifiers: true, dollarQuotes: false };
@@ -540,7 +544,9 @@ function lastingWordOf(stmt: string, dialect: DbDialect, options: SqlGuardOption
   if (first === "UPDATE" && !words.includes("SET")) return first;
   const text = words.join(" ");
   if (CHANGES_THE_SCHEMA.test(text) && !CHANGES_THE_SCHEMA_ALONE.test(text)) return words.slice(0, words[1] === "OR" ? 4 : 2).join(" ");
-  if (dialect === "mysql" || dialect === "mariadb") return words.find((word) => WRITES_A_FILE_ON_MYSQL.has(word));
+  const isMySql = dialect === "mysql" || dialect === "mariadb";
+  const writesAFile = isMySql ? words.find((word) => WRITES_A_FILE_ON_MYSQL.has(word)) : undefined;
+  if (writesAFile) return writesAFile;
   return lastingFunctionIn(stmt, options);
 }
 

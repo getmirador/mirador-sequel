@@ -1,3 +1,4 @@
+import { SQL } from "bun";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { BunSqlAdapter } from "../sequel/drivers/bun-sql.ts";
 import type { ConnectionSecret } from "../sequel/model.ts";
@@ -17,6 +18,83 @@ async function untilNoSessions(sessions: () => Promise<number>): Promise<void> {
 async function sessionCipherOf(adapter: BunSqlAdapter, conn: ConnectionSecret): Promise<string> {
   const { rows } = await adapter.runReadOnlyQuery(conn, "SHOW SESSION STATUS LIKE 'Ssl_cipher'");
   return String(rows[0]?.Value ?? "");
+}
+
+/** Tables without transactions that a proposal only reaches through what the server has stored. */
+async function expectHiddenWritesUntried(root: ConnectionSecret & { url: string }): Promise<void> {
+  const server = new SQL(root.url.replace(/^mariadb:/, "mysql:"), { max: 1, tls: root.dialect === "mysql" ? { rejectUnauthorized: false } : false });
+  const lines = async () => (await server.unsafe("SELECT note FROM journal.`lines`")).length;
+  try {
+    for (const statement of [
+      "SET GLOBAL log_bin_trust_function_creators = 1",
+      "CREATE DATABASE journal",
+      "CREATE TABLE journal.`lines` (note VARCHAR(20)) ENGINE = MyISAM",
+      "CREATE TABLE journal.entries (note VARCHAR(20))",
+      "CREATE TRIGGER journal.entry_added AFTER INSERT ON journal.entries FOR EACH ROW INSERT INTO `lines` VALUES (NEW.note)",
+      "CREATE VIEW journal_lines AS SELECT note FROM journal.`lines`",
+      "CREATE VIEW lines_again AS SELECT note FROM journal_lines",
+      "CREATE TABLE orders (id INT, state VARCHAR(20))",
+      "CREATE TABLE stock (id INT, state VARCHAR(20))",
+      "CREATE TABLE plain (id INT, state VARCHAR(20))",
+      "CREATE VIEW plain_view AS SELECT id, state FROM plain",
+      "CREATE FUNCTION noted(what VARCHAR(20)) RETURNS VARCHAR(20) MODIFIES SQL DATA BEGIN INSERT INTO journal.`lines` VALUES (what); RETURN what; END",
+      "CREATE TRIGGER stock_changed AFTER UPDATE ON stock FOR EACH ROW INSERT INTO journal.`lines` VALUES (NEW.state)",
+      "CREATE TRIGGER order_changed AFTER UPDATE ON orders FOR EACH ROW UPDATE stock SET state = NEW.state",
+      "CREATE TABLE parcels (id INT)",
+      "CREATE PROCEDURE note_parcel() INSERT INTO journal.`lines` VALUES ('parcel')",
+      "CREATE TRIGGER parcel_added AFTER INSERT ON parcels FOR EACH ROW CALL note_parcel()",
+      "INSERT INTO orders VALUES (1, 'new')",
+      "INSERT INTO stock VALUES (1, 'new')",
+      "INSERT INTO plain VALUES (1, 'new')",
+      "CREATE USER clerk IDENTIFIED BY 'clerkpw'",
+      "GRANT SELECT, INSERT, UPDATE, EXECUTE ON sequeldb.* TO clerk",
+      "CREATE USER manager IDENTIFIED BY 'managerpw'",
+      "GRANT ALL ON sequeldb.* TO manager",
+    ])
+      await server.unsafe(statement);
+    for (const [sql, through] of [
+      ["INSERT INTO journal_lines VALUES ('by a view')", 'the view "journal_lines"'],
+      ["INSERT INTO lines_again VALUES ('by two views')", 'the view "journal_lines"'],
+      ["UPDATE stock SET state = 'by a trigger'", 'the trigger "stock_changed"'],
+      ["UPDATE orders SET state = 'by two triggers'", 'the trigger "stock_changed"'],
+      ["UPDATE plain SET state = noted('by a function')", 'the function "noted"'],
+      ["INSERT INTO parcels VALUES (1)", 'the procedure "note_parcel"'],
+      ["INSERT INTO journal.entries VALUES ('in another db')", 'the trigger "entry_added"'],
+    ] as const) {
+      const { dryRunMode, caveats } = await tryProposal(root, sql);
+      expect([sql, dryRunMode, caveats[0], await lines()]).toEqual([
+        sql,
+        "preview-only",
+        `The storage engine of "lines", which ${through} uses, has no transactions, so a write there can't be rolled back.`,
+        0,
+      ]);
+    }
+    expect(await tryProposal(root, "UPDATE plain_view SET state = 'tried'")).toMatchObject({ dryRunMode: "transaction-rollback", affectedRows: 1 });
+
+    const signedInAs = (user: string): ConnectionSecret => ({ ...root, id: `${root.id}-${user}`, url: root.url.replace("root:rootpw", `${user}:${user}pw`) });
+    const unknown = "so whether a rollback would take back all it writes isn't known.";
+    for (const [user, sql, why] of [
+      ["clerk", "INSERT INTO journal_lines VALUES ('by a view')", 'This account may not read the definition of the view "journal_lines"'],
+      ["clerk", "UPDATE plain SET state = noted('by a function')", 'This account may not read the definition of the function "noted"'],
+      ["manager", "INSERT INTO journal_lines VALUES ('by a view')", 'The view "journal_lines" runs as another account, which may write to tables this one can\'t see'],
+      ["manager", "UPDATE stock SET state = 'by a trigger'", 'The trigger "stock_changed" runs as another account, which may write to tables this one can\'t see'],
+    ] as const) {
+      const { dryRunMode, caveats } = await tryProposal(signedInAs(user), sql);
+      expect([user, sql, dryRunMode, caveats[0], await lines()]).toEqual([user, sql, "preview-only", `${why}, ${unknown}`, 0]);
+    }
+    for (const user of ["clerk", "manager"]) expect((await tryProposal(signedInAs(user), "UPDATE plain SET state = 'tried'")).dryRunMode).toBe("transaction-rollback");
+
+    const manager = new SQL(signedInAs("manager").url!.replace(/^mariadb:/, "mysql:"), { max: 1, tls: root.dialect === "mysql" ? { rejectUnauthorized: false } : false });
+    try {
+      await manager.unsafe("CREATE TRIGGER plain_changed AFTER UPDATE ON plain FOR EACH ROW INSERT INTO parcels_seen VALUES (NEW.id)");
+      await manager.unsafe("CREATE TABLE parcels_seen (id INT)");
+      expect((await tryProposal(signedInAs("manager"), "UPDATE plain SET state = 'by their own trigger'")).dryRunMode).toBe("transaction-rollback");
+    } finally {
+      await manager.close();
+    }
+  } finally {
+    await server.close();
+  }
 }
 
 describe.skipIf(!RUN_PG)("Sequel live Docker PostgreSQL integration", () => {
@@ -310,6 +388,10 @@ describe.skipIf(!RUN_MYSQL)("Sequel live Docker MySQL integration", () => {
     expect((await tryProposal(root, "UPDATE proposed SET id = 3 WHERE 'no_rollbacks' <> ''")).dryRunMode).toBe("transaction-rollback");
   });
 
+  test("MySQL: a proposal that reaches a table without transactions through a view, a trigger or a function isn't tried", async () => {
+    await expectHiddenWritesUntried({ ...myConn, id: "docker-my-hidden", url: `mysql://root:rootpw@127.0.0.1:${myPort}/sequeldb` });
+  }, 30_000);
+
   test("MySQL: a proposal is tried and applied by the quotes of the session's own sql_mode", async () => {
     const root: ConnectionSecret = { ...myConn, id: "docker-my-root", url: `mysql://root:rootpw@127.0.0.1:${myPort}/sequeldb` };
     await myAdapter.applyMutation(root, "CREATE TABLE paths (dir VARCHAR(20))");
@@ -430,6 +512,17 @@ describe.skipIf(!RUN_MYSQL)("Sequel live Docker MariaDB without TLS", () => {
     expect(rows[0]?.Value).toBe("DISABLED");
     expect(await sessionCipherOf(mariaAdapter, mariaConn)).toBe("");
   });
+
+  test("MariaDB: a proposal that reaches a table without transactions through a view, a trigger or a function isn't tried", async () => {
+    const root = { ...mariaConn, id: "docker-maria-hidden", url: `mariadb://root:rootpw@127.0.0.1:${mariaPort}/sequeldb` };
+    await expectHiddenWritesUntried(root);
+    await mariaAdapter.applyMutation(root, "CREATE TABLE versioned (id INT) ENGINE = MyISAM WITH SYSTEM VERSIONING");
+    expect((await tryProposal(root, "INSERT INTO versioned VALUES (1)")).dryRunMode).toBe("preview-only");
+    await mariaAdapter.applyMutation(root, "CREATE SEQUENCE numbered");
+    expect((await tryProposal(root, "SELECT SETVAL(numbered, 500)")).dryRunMode).toBe("preview-only");
+    await expect(mariaAdapter.runReadOnlyQuery(root, "SELECT SETVAL(numbered, 500)")).rejects.toThrow("What setval() does lasts");
+    expect((await tryProposal(root, "INSERT INTO parcels_seen SELECT NEXT VALUE FOR numbered")).rowDiffs).toMatchObject([{ after: { id: 1 } }]);
+  }, 30_000);
 });
 
 describe.skipIf(!RUN_MYSQL)("Sequel live Docker MySQL whose TLS handshake fails", () => {

@@ -16,6 +16,7 @@ import {
   type TableInfo,
 } from "../model.ts";
 import { analyzeSql, parseMutationTarget, splitStatements, SQL_LEXING, whyNotDryRun, type SqlAnalysis, type SqlGuardOptions } from "../sql-guard.ts";
+import { whyMySqlKeepsWrites } from "./mysql-rollback.ts";
 import { previewOnly, type ApplyResult, type DbAdapter, type DryRunResult, type QueryOptions } from "./types.ts";
 
 const DEFAULT_MAX_ROWS = 200;
@@ -121,13 +122,6 @@ async function runOneStatement(connection: ReservedSQL | TransactionSQL, text: s
     if (errnoOf(error) === NOT_FOR_PREPARED_STATEMENTS) return connection.unsafe(text);
     throw error;
   }
-}
-
-/** Whether the name stands on its own somewhere in the SQL, whether quoted or not; a quote inside a name is written twice. */
-function namesTable(sqlText: string, name: string): boolean {
-  const text = sqlText.replace(/([`"])\1/g, "$1");
-  const literalName = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return new RegExp(`(?<![\\w$\u0080-\uFFFF])${literalName}(?![\\w$\u0080-\uFFFF])`, "i").test(text);
 }
 
 function assertOneRead(analysis: SqlAnalysis) {
@@ -607,8 +601,8 @@ export class BunSqlAdapter implements DbAdapter {
     const whyNot = whyNotDryRun(sqlText, this.dialect, lexing);
     if (whyNot) return previewOnly(affectedTables, whyNot);
 
-    const keptTable = this.dialect === "postgres" ? undefined : await this.namedTableWithoutRollback(tx, sqlText);
-    if (keptTable) return previewOnly(affectedTables, `The storage engine of "${keptTable}" has no transactions, so a write there can't be rolled back.`);
+    const whyWritesStay = this.dialect === "postgres" ? undefined : await whyMySqlKeepsWrites(tx, sqlText);
+    if (whyWritesStay) return previewOnly(affectedTables, whyWritesStay);
     const q = DIALECT_META[this.dialect].quoteId;
 
     const findPkCols = (ref: { schema?: string; table: string }): string[] => {
@@ -683,19 +677,6 @@ export class BunSqlAdapter implements DbAdapter {
       rowDiffs,
       truncated,
     };
-  }
-
-  /** A table on MySQL that keeps what is written in spite of a rollback, as MyISAM does, and that the SQL names. */
-  private async namedTableWithoutRollback(sql: TransactionSQL, sqlText: string): Promise<string | undefined> {
-    const rows = toRowArray(
-      await sql.unsafe(
-        `SELECT TABLE_NAME AS name, TABLE_SCHEMA AS db, TABLE_SCHEMA = DATABASE() AS is_current FROM information_schema.TABLES
-         WHERE TABLE_TYPE = 'BASE TABLE' AND ENGINE NOT IN (SELECT ENGINE FROM information_schema.ENGINES WHERE TRANSACTIONS = 'YES')`,
-      ),
-    );
-    const isNamed = (name: unknown) => namesTable(sqlText, String(name));
-    const kept = rows.find(({ name, db, is_current }) => isNamed(name) && (Number(is_current) === 1 || isNamed(db)));
-    return kept && String(kept.name);
   }
 
   async applyMutation(conn: ConnectionSecret, sqlText: string): Promise<ApplyResult> {

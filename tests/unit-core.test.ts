@@ -22,6 +22,8 @@ describe("Sequel core helpers, SQL guard, and discovery", () => {
       ["postgres", "CREATE OR REPLACE FUNCTION f() RETURNS void LANGUAGE plpgsql AS $$ BEGIN COPY t TO '/tmp/t'; END $$; SELECT f()", "CREATE OR REPLACE FUNCTION"],
       ["postgres", "CREATE EXTENSION dblink", "CREATE EXTENSION"],
       ["postgres", "UPDATE t SET a = lo_export(b, '/tmp/t')", "lo_export"],
+      ["postgres", "SELECT setval('t_id_seq', 500)", "setval"],
+      ["mariadb", "SELECT SETVAL(t_seq, 500)", "setval"],
       ["mysql", "UPDATE t SET a = 1; COMMIT", "COMMIT"],
       ["mysql", "CREATE TABLE t (a INT)", "CREATE"],
       ["mysql", "GRANT SELECT ON t TO u", "GRANT"],
